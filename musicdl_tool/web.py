@@ -40,6 +40,7 @@ from .player import (
 from .playlist_import import fetch_online_playlist, match_playlist_against_library
 from .playlists import PlaylistStore
 from .postprocess import postprocess_track
+from .source_health import LOSSLESS_EXTS as _SH_LOSSLESS_EXTS, SourceHealthTracker
 from .watcher import _is_foobar_running
 from .pymusicdl_client import PyMusicDLClient
 from .tags import (
@@ -333,6 +334,7 @@ class _WebAppState:
             manifest_path=manifest_path,
         )
         self.analytics = AnalyticsStore(db_path=analytics_db_path)
+        self.source_health = SourceHealthTracker()
         self.player = AudioPlayer(music_dir=music_dir)
         self.playlists = PlaylistStore(music_dir=music_dir)
         self.downloads = DownloadQueueManager(
@@ -438,6 +440,7 @@ class _WebAppState:
             rel = str(saved_path.resolve().relative_to(self.music_dir.resolve()))
         except ValueError:
             rel = saved_path.name
+        self._broadcast_sse("downloads_changed", {"ts": time.time(), "file": rel})
         played = False
         if play_after:
             self.player.play(rel)
@@ -844,6 +847,10 @@ def _make_handler(state: _WebAppState) -> type[BaseHTTPRequestHandler]:
                     self._send_json({"backups": list_tag_backups(limit=limit)})
                     return
 
+                if path == "/api/sources/health":
+                    self._send_json({"sources": state.source_health.summary()})
+                    return
+
                 if path == "/api/library/albums":
                     q = (qs.get("q", [""])[0] or "").strip()
                     sort_by = (qs.get("sort", ["name"])[0] or "name").strip()
@@ -1060,6 +1067,7 @@ def _make_handler(state: _WebAppState) -> type[BaseHTTPRequestHandler]:
                         limit = 15
 
                     scored: list[tuple[int, float, dict[str, Any]]] = []
+                    t_search0 = time.monotonic()
                     if engine == "pymusicdl":
                         client = PyMusicDLClient(sources=sources, search_size_per_source=5)
                         results = client.search(query, sources=sources)
@@ -1074,6 +1082,26 @@ def _make_handler(state: _WebAppState) -> type[BaseHTTPRequestHandler]:
                         for song in results:
                             score = float(go_client.score_match(song, query))
                             scored.append((0, score, song))
+
+                    search_lat_ms = (time.monotonic() - t_search0) * 1000.0
+                    per_src_lossless: dict[str, bool] = {}
+                    for _t, _s, song in scored:
+                        s_name = str(song.get("source") or "").strip().lower()
+                        if not s_name:
+                            continue
+                        ext_s = str(song.get("ext") or "").lower()
+                        if ext_s and not ext_s.startswith("."):
+                            ext_s = "." + ext_s
+                        qual_s = str(song.get("quality") or "").lower()
+                        is_ll = ext_s in _SH_LOSSLESS_EXTS or "flac" in qual_s or "lossless" in qual_s or "sq" in qual_s
+                        per_src_lossless[s_name] = per_src_lossless.get(s_name, False) or is_ll
+                    for s_name, has_ll in per_src_lossless.items():
+                        state.source_health.record(s_name, ok=True, latency_ms=search_lat_ms, lossless=has_ll)
+                    if sources:
+                        for s_raw in sources:
+                            s_norm = str(s_raw or "").strip().lower()
+                            if s_norm and s_norm not in per_src_lossless:
+                                state.source_health.record(s_norm, ok=False, latency_ms=search_lat_ms, error="no_results")
 
                     scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
                     candidates = []
@@ -1134,6 +1162,7 @@ def _make_handler(state: _WebAppState) -> type[BaseHTTPRequestHandler]:
                         play_after=do_play,
                         meta=meta,
                     )
+                    state._broadcast_sse("downloads_changed", {"ts": time.time()})
                     self._send_json({"ok": True, "job_id": job["job_id"], "job": job})
                     return
 
@@ -1150,6 +1179,7 @@ def _make_handler(state: _WebAppState) -> type[BaseHTTPRequestHandler]:
                     if job is None:
                         self._send_json({"error": "下载任务不存在"}, status=HTTPStatus.NOT_FOUND)
                         return
+                    state._broadcast_sse("downloads_changed", {"ts": time.time()})
                     self._send_json({"ok": True, "job": job})
                     return
 
@@ -1162,11 +1192,13 @@ def _make_handler(state: _WebAppState) -> type[BaseHTTPRequestHandler]:
                     if job is None:
                         self._send_json({"error": "下载任务不存在"}, status=HTTPStatus.NOT_FOUND)
                         return
+                    state._broadcast_sse("downloads_changed", {"ts": time.time()})
                     self._send_json({"ok": True, "job": job})
                     return
 
                 if path == "/api/downloads/clear":
                     deleted = state.downloads.clear_finished()
+                    state._broadcast_sse("downloads_changed", {"ts": time.time()})
                     self._send_json({"ok": True, "deleted": deleted, "counts": state.downloads.counts()})
                     return
 
@@ -1495,9 +1527,13 @@ def _make_handler(state: _WebAppState) -> type[BaseHTTPRequestHandler]:
                                         state._quality_batch["error"] = str(exc)
                                 with state._quality_lock:
                                     state._quality_batch["done"] = idx
+                                    q_snap = dict(state._quality_batch)
+                                state._broadcast_sse("quality_changed", q_snap)
                             with state._quality_lock:
                                 state._quality_batch["running"] = False
                                 state._quality_batch["current"] = ""
+                                q_done = dict(state._quality_batch)
+                            state._broadcast_sse("quality_changed", q_done)
 
                         threading.Thread(target=_run_batch, daemon=True, name="quality-batch").start()
                     self._send_json({"ok": True, "batch": snap})

@@ -177,6 +177,7 @@ input[type=range].slider.always-thumb::-webkit-slider-thumb{opacity:1}
 }
 .nav-item:hover{background:var(--surface-hover);color:var(--text)}
 .nav-item.active{background:var(--accent-soft);color:#fff;font-weight:600}
+.nav-item.drag-over{background:var(--accent-soft);outline:1px dashed var(--accent);outline-offset:-1px}
 .nav-item.active svg.ico{color:var(--accent)}
 .nav-item .nav-label{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .nav-item .nav-count{font-size:.71rem;color:var(--text3);font-variant-numeric:tabular-nums}
@@ -1140,7 +1141,11 @@ tr:hover td{background:var(--surface-hover)}
       <section class="view-panel" id="view-tags">
         <div class="view-header-row">
           <h2 class="view-title">本地曲库标签整理</h2>
-          <button class="glass sm" id="btnRescan">重新扫描曲库</button>
+          <div style="display:flex;gap:8px;align-items:center">
+            <button class="glass sm" id="btnCheckDuplicates">重复曲目查重</button>
+            <button class="glass sm" id="btnTagBackups">撤销历史</button>
+            <button class="glass sm" id="btnRescan">重新扫描曲库</button>
+          </div>
         </div>
         <div class="filter-bar">
           <input type="text" id="libQuery" placeholder="搜索文件名 / 标题 / 歌手 / 专辑..." style="flex:1;min-width:220px;max-width:360px">
@@ -2290,7 +2295,7 @@ function renderCollectionTracks(){
     const isCur=!!curFile&&t.file===curFile;
     const eqCls=playingNow?'eq-bars':'eq-bars paused';
     const qBadge=qualityMicroBadge(t);
-    return `<div class="track-row${isCur?' playing':''}" data-file="${ef}" data-idx="${i}">
+    return `<div class="track-row${isCur?' playing':''}" draggable="true" data-file="${ef}" data-idx="${i}">
       <div class="tr-idx">
         <span class="idx-num">${String(i+1).padStart(2,'0')}</span>
         <span class="${eqCls}"><span></span><span></span><span></span></span>
@@ -2927,6 +2932,14 @@ try{
   es.onmessage=e=>{
     try{
       const payload=JSON.parse(e.data);
+      if(payload&&payload.event==='downloads_changed'){
+        refreshDownloads(true);
+        return;
+      }
+      if(payload&&payload.event==='quality_changed'){
+        if(currentView==='quality') loadQualityView();
+        return;
+      }
       if(payload&&payload.state&&engineMode==='coreaudio'){
         playerState=payload.state;
         lastPolledPos=payload.state.position||0;
@@ -3053,6 +3066,19 @@ function renderCmdPalette(query){
     }
   }
   cmdItems=[...acts,...tracks];
+  if(q){
+    const rawQ=(query||'').trim();
+    cmdItems.push({
+      label:`在线搜索「${rawQ}」`,
+      hint:'全网音源',
+      run:()=>{
+        switchView('search');
+        const inp=document.getElementById('globalSearchInput');
+        if(inp) inp.value=rawQ;
+        doSearch(rawQ);
+      },
+    });
+  }
   cmdSelIdx=0;
   list.innerHTML=cmdItems.map((it,i)=>`<div class="cmd-item${i===0?' active':''}" data-cmd-idx="${i}"><span>${escapeHtml(it.label)}</span><small>${escapeHtml(it.hint||'')}</small></div>`).join('')||'<div style="padding:18px;text-align:center;color:var(--text3);font-size:.8rem">无匹配命令</div>';
 }
@@ -3901,6 +3927,105 @@ function closeModal(){
   if(m) m.remove();
   if(modalKeydownHandler){document.removeEventListener('keydown',modalKeydownHandler);modalKeydownHandler=null;}
 }
+
+document.getElementById('btnCheckDuplicates')?.addEventListener('click',async()=>{
+  showModal(`<h3>重复曲目查重</h3><div style="padding:20px;text-align:center;color:var(--text2)">正在分析曲库重复项...</div>`);
+  try{
+    const r=await api('/api/library/duplicates');
+    const groups=r.groups||[];
+    if(!groups.length){
+      showModal(`<h3>重复曲目查重</h3><div style="padding:18px 0;color:var(--text2)">未发现重复曲目，曲库非常干净。</div><div class="actions"><button type="button" class="primary pill-btn" onclick="closeModal()">知道了</button></div>`);
+      return;
+    }
+    const body=groups.slice(0,50).map(g=>{
+      const rows=(g.tracks||[]).map(t=>`<div class="imp-row" style="align-items:center">
+        <span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${t.recommended_keep?'<span class="badge badge-green" style="margin-right:6px">建议保留</span>':''}${escapeHtml(t.file)}</span>
+        <small style="white-space:nowrap;margin-left:8px">${escapeHtml((t.ext||'').toUpperCase())} · 分 ${t.quality_score||0}</small>
+      </div>`).join('');
+      return `<div style="margin-bottom:12px;padding:10px;border:1px solid var(--border);border-radius:8px"><div style="font-weight:600;margin-bottom:6px">${escapeHtml(g.title)} <span style="color:var(--text3);font-weight:400">${escapeHtml(g.artist||'')}</span></div>${rows}</div>`;
+    }).join('');
+    showModal(`<h3>重复曲目查重（${r.group_count} 组 / 多余 ${r.duplicate_count} 首）</h3><div style="max-height:55vh;overflow:auto;margin:10px 0">${body}</div><div class="actions"><button type="button" class="primary pill-btn" onclick="closeModal()">关闭</button></div>`);
+  }catch(e){
+    showModal(`<h3>重复曲目查重</h3><div style="color:#f87171;padding:12px 0">加载失败: ${escapeHtml(e.message)}</div><div class="actions"><button type="button" class="glass" onclick="closeModal()">关闭</button></div>`);
+  }
+});
+
+async function openTagBackupsModal(){
+  showModal(`<h3>标签撤销历史</h3><div style="padding:20px;text-align:center;color:var(--text2)">加载备份记录中...</div>`);
+  try{
+    const r=await api('/api/tags/backups?limit=30');
+    const items=r.backups||[];
+    if(!items.length){
+      showModal(`<h3>标签撤销历史</h3><div style="padding:18px 0;color:var(--text2)">暂无批量标签修改备份记录。</div><div class="actions"><button type="button" class="primary pill-btn" onclick="closeModal()">关闭</button></div>`);
+      return;
+    }
+    const rows=items.map(b=>`<div class="imp-row" style="align-items:center;gap:10px">
+      <div style="min-width:0;flex:1">
+        <div style="font-size:.82rem;font-weight:500">${escapeHtml(b.name)}</div>
+        <small style="color:var(--text3)">${escapeHtml(b.created_at||'')} · ${b.count||0} 首</small>
+      </div>
+      <button type="button" class="glass sm" data-rollback="${escapeHtml(b.name)}">回滚</button>
+    </div>`).join('');
+    showModal(`<h3>标签撤销历史</h3><div id="tagBackupList" style="max-height:55vh;overflow:auto;margin:10px 0">${rows}</div><div class="actions"><button type="button" class="primary pill-btn" onclick="closeModal()">关闭</button></div>`);
+    document.getElementById('tagBackupList')?.addEventListener('click',async e=>{
+      const btn=e.target.closest('button[data-rollback]');
+      if(!btn) return;
+      const name=btn.dataset.rollback||'';
+      if(!name) return;
+      btn.disabled=true;btn.textContent='回滚中...';
+      try{
+        const res=await api('/api/tags/rollback',{method:'POST',body:JSON.stringify({backup:name})});
+        toast(`已回滚 ${res.restored_count||0} 首曲目标签`,'success');
+        if(libLoaded) loadLibrary();
+        closeModal();
+      }catch(err){
+        toast('回滚失败: '+err.message,'error');
+        btn.disabled=false;btn.textContent='回滚';
+      }
+    });
+  }catch(e){
+    showModal(`<h3>标签撤销历史</h3><div style="color:#f87171;padding:12px 0">加载失败: ${escapeHtml(e.message)}</div><div class="actions"><button type="button" class="glass" onclick="closeModal()">关闭</button></div>`);
+  }
+}
+document.getElementById('btnTagBackups')?.addEventListener('click',openTagBackupsModal);
+
+/* Drag-and-drop tracks into playlists */
+document.getElementById('plTrackList')?.addEventListener('dragstart',e=>{
+  const row=e.target.closest('.track-row[data-file]');
+  if(!row||!e.dataTransfer) return;
+  const f=row.dataset.file||'';
+  if(!f) return;
+  e.dataTransfer.setData('text/plain',f);
+  e.dataTransfer.effectAllowed='copy';
+});
+const plNavEl=document.getElementById('playlistNavList');
+plNavEl?.addEventListener('dragover',e=>{
+  const nav=e.target.closest('.nav-item[data-plid]');
+  if(!nav) return;
+  e.preventDefault();
+  if(e.dataTransfer) e.dataTransfer.dropEffect='copy';
+  plNavEl.querySelectorAll('.nav-item.drag-over').forEach(x=>{if(x!==nav)x.classList.remove('drag-over');});
+  nav.classList.add('drag-over');
+});
+plNavEl?.addEventListener('dragleave',e=>{
+  const nav=e.target.closest('.nav-item[data-plid]');
+  if(nav&&!nav.contains(e.relatedTarget)) nav.classList.remove('drag-over');
+});
+plNavEl?.addEventListener('drop',async e=>{
+  const nav=e.target.closest('.nav-item[data-plid]');
+  if(!nav) return;
+  e.preventDefault();
+  nav.classList.remove('drag-over');
+  const plid=nav.dataset.plid||'';
+  const file=(e.dataTransfer&&e.dataTransfer.getData('text/plain'))||'';
+  if(!plid||!file) return;
+  try{
+    await api('/api/playlists/add-tracks',{method:'POST',body:JSON.stringify({id:plid,files:[file]})});
+    toast('已拖入歌单','success');
+    await loadPlaylists();
+    if(currentView==='collection'&&activePlaylistId===plid) loadActiveCollection();
+  }catch(err){toast('添加到歌单失败: '+err.message,'error');}
+});
 
 function openAddToPlaylistModal(file){
   const opts=playlists.map(p=>`<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)} (${p.track_count})</option>`).join('');
