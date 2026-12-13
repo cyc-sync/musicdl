@@ -1,13 +1,18 @@
 from __future__ import annotations
 
 import re
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, urlparse
 
 import httpx
 
+from .library_db import FAKE_LOSSLESS_VERDICTS
+
 if TYPE_CHECKING:
     from .library_db import LibraryIndex
+
+LOSSY_EXTS = frozenset({".mp3", ".m4a", ".aac", ".ogg", ".opus", ".wma"})
 
 
 def _norm_text(s: str) -> str:
@@ -223,14 +228,25 @@ def match_playlist_against_library(
                         break
 
         if local_track is not None:
+            local_file = local_track.get("file") or local_track.get("file_path") or local_track.get("path") or ""
+            ext = str(local_track.get("ext") or (Path(local_file).suffix if local_file else "")).lower()
+            verdict = str(local_track.get("lossless_verdict") or "").lower()
+            if verdict in FAKE_LOSSLESS_VERDICTS:
+                low_quality_reason = "fake_lossless"
+            elif ext in LOSSY_EXTS:
+                low_quality_reason = "lossy"
+            else:
+                low_quality_reason = ""
             entry: dict[str, Any] = {
                 "title": rt.get("title"),
                 "artist": rt.get("artist"),
                 "album": rt.get("album"),
                 "duration": rt.get("duration"),
                 "status": "local",
-                "local_file": local_track.get("file") or local_track.get("file_path") or local_track.get("path") or "",
+                "local_file": local_file,
                 "local_track": local_track,
+                "is_low_quality": bool(low_quality_reason),
+                "low_quality_reason": low_quality_reason,
             }
             matched.append(entry)
         else:
@@ -245,11 +261,14 @@ def match_playlist_against_library(
 
         items.append(entry)
 
+    low_quality = [e for e in matched if e.get("is_low_quality")]
     return {
         "total": len(remote_tracks),
         "matched_count": len(matched),
         "missing_count": len(missing),
+        "low_quality_count": len(low_quality),
         "matched": matched,
         "missing": missing,
+        "low_quality": low_quality,
         "items": items,
     }

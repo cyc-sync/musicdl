@@ -28,7 +28,7 @@ from .dsp import EQ_BANDS, EQ_PRESETS, compute_replaygain_ebur128, write_replayg
 from .fake_lossless import DEFAULT_MUSIC_DIR
 from .library_db import LibraryIndex
 from .lossless_check import check_lossless
-from .lyrics import get_lyrics as fetch_track_lyrics
+from .lyrics import get_lyrics as fetch_track_lyrics, set_lrc_offset
 from .macos_media import MacOSMediaController
 from .player import (
     AudioPlayer,
@@ -42,7 +42,16 @@ from .playlists import PlaylistStore
 from .postprocess import postprocess_track
 from .watcher import _is_foobar_running
 from .pymusicdl_client import PyMusicDLClient
-from .tags import detect_issues, read_tags, scan_library, write_tags
+from .tags import (
+    ALLOWED_TAG_KEYS,
+    batch_update_tags,
+    detect_issues,
+    list_tag_backups,
+    read_tags,
+    rollback_tag_backup,
+    scan_library,
+    write_tags,
+)
 
 _AUDIO_MIME_MAP = {
     ".flac": "audio/flac",
@@ -61,17 +70,6 @@ DEFAULT_HOST = "0.0.0.0"
 DEFAULT_PORT = 18765
 DEFAULT_MANIFEST_PATH = PROJECT_ROOT / "data" / "tags_manifest.json"
 UI_HTML_PATH = Path(__file__).with_name("web_ui.html")
-
-ALLOWED_TAG_KEYS = (
-    "title",
-    "artist",
-    "album",
-    "albumartist",
-    "tracknumber",
-    "discnumber",
-    "date",
-    "genre",
-)
 
 _MAX_CACHE_SIZE = 200
 _SEARCH_CACHE: OrderedDict[str, dict[str, Any]] = OrderedDict()
@@ -832,6 +830,20 @@ def _make_handler(state: _WebAppState) -> type[BaseHTTPRequestHandler]:
                     self._send_json(state.library.list_facets())
                     return
 
+                if path == "/api/library/duplicates":
+                    if not state.library.get_status()["has_data"] and state.music_dir.exists():
+                        state.library.sync(force_full=False)
+                    self._send_json(state.library.find_duplicates())
+                    return
+
+                if path == "/api/tags/backups":
+                    try:
+                        limit = min(max(int(qs.get("limit", ["50"])[0]), 1), 200)
+                    except ValueError:
+                        limit = 50
+                    self._send_json({"backups": list_tag_backups(limit=limit)})
+                    return
+
                 if path == "/api/library/albums":
                     q = (qs.get("q", [""])[0] or "").strip()
                     sort_by = (qs.get("sort", ["name"])[0] or "name").strip()
@@ -1579,6 +1591,50 @@ def _make_handler(state: _WebAppState) -> type[BaseHTTPRequestHandler]:
                         pass
 
                     self._send_json({"ok": True, "track": updated_item})
+                    return
+
+                if path == "/api/tags/batch":
+                    items = body.get("items")
+                    if not isinstance(items, list) or not items:
+                        self._send_json({"error": "items 必须为非空数组"}, status=HTTPStatus.BAD_REQUEST)
+                        return
+                    res = batch_update_tags(items, state.music_dir)
+                    for rel_f in res.get("changed_files") or []:
+                        try:
+                            state.library.upsert_track(_resolve_in_music_dir(rel_f, state.music_dir))
+                        except Exception:
+                            pass
+                    self._send_json({"ok": True, **res})
+                    return
+
+                if path == "/api/tags/rollback":
+                    backup_name = str(body.get("backup") or "").strip()
+                    if not backup_name:
+                        self._send_json({"error": "缺少 backup 参数"}, status=HTTPStatus.BAD_REQUEST)
+                        return
+                    res = rollback_tag_backup(backup_name, state.music_dir)
+                    for rel_f in res.get("restored_files") or []:
+                        try:
+                            state.library.upsert_track(_resolve_in_music_dir(rel_f, state.music_dir))
+                        except Exception:
+                            pass
+                    self._send_json({"ok": True, **res})
+                    return
+
+                if path == "/api/lyrics/offset":
+                    file_key = str(body.get("file") or "")
+                    resolved = _resolve_in_music_dir(file_key, state.music_dir)
+                    try:
+                        offset_ms = int(body.get("offset_ms", 0))
+                    except (TypeError, ValueError):
+                        self._send_json({"error": "offset_ms 必须为整数"}, status=HTTPStatus.BAD_REQUEST)
+                        return
+                    offset_ms = max(-60000, min(60000, offset_ms))
+                    ok = set_lrc_offset(resolved, offset_ms)
+                    if not ok:
+                        self._send_json({"error": "未找到可写入偏移的歌词文件"}, status=HTTPStatus.BAD_REQUEST)
+                        return
+                    self._send_json({"ok": True, "file": file_key, "offset_ms": offset_ms})
                     return
 
                 self._send_json({"error": "Not found"}, status=HTTPStatus.NOT_FOUND)

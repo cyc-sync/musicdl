@@ -686,6 +686,72 @@ class LibraryIndex:
             ],
         }
 
+    def find_duplicates(self) -> dict[str, Any]:
+        """Find duplicate tracks by normalized (title, artist) and rank by quality."""
+        lossless_exts = {".flac", ".wav", ".alac", ".ape", ".dsf"}
+        true_set = set(TRUE_LOSSLESS_VERDICTS)
+        fake_set = set(FAKE_LOSSLESS_VERDICTS)
+
+        def _norm_key(val: str) -> str:
+            s = re.sub(r"[^\w\u4e00-\u9fff]+", "", (val or "").lower())
+            return s.strip()
+
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM tracks ORDER BY file ASC").fetchall()
+
+        buckets: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        for r in rows:
+            t = self._row_to_track(r)
+            title_k = _norm_key(t.get("title") or Path(t["file"]).stem)
+            artist_k = _norm_key(t.get("artist") or "")
+            if not title_k:
+                continue
+            buckets.setdefault((title_k, artist_k), []).append(t)
+
+        groups: list[dict[str, Any]] = []
+        for (_tk, _ak), items in sorted(buckets.items()):
+            if len(items) < 2:
+                continue
+            scored: list[tuple[float, dict[str, Any]]] = []
+            for t in items:
+                verdict = str(t.get("lossless_verdict") or "").lower()
+                ext = str(t.get("ext") or "").lower()
+                if verdict in true_set:
+                    base = 400.0
+                elif verdict in fake_set:
+                    base = 0.0
+                elif ext in lossless_exts:
+                    base = 250.0
+                else:
+                    base = 120.0
+                sr = min(50.0, float(t.get("sample_rate") or 0) / 4000.0)
+                bits = min(24.0, float(t.get("bits_per_sample") or 0))
+                size_mb = min(15.0, float(t.get("size_bytes") or 0) / 1e7)
+                score = round(base + sr + bits + size_mb, 2)
+                entry = dict(t)
+                entry["quality_score"] = score
+                scored.append((score, entry))
+
+            scored.sort(key=lambda pair: (-pair[0], pair[1]["file"]))
+            ranked: list[dict[str, Any]] = []
+            for idx, (_s, entry) in enumerate(scored):
+                entry["recommended_keep"] = idx == 0
+                ranked.append(entry)
+            groups.append(
+                {
+                    "title": ranked[0].get("title") or Path(ranked[0]["file"]).stem,
+                    "artist": ranked[0].get("artist") or "",
+                    "count": len(ranked),
+                    "tracks": ranked,
+                }
+            )
+
+        return {
+            "group_count": len(groups),
+            "duplicate_count": sum(g["count"] - 1 for g in groups),
+            "groups": groups,
+        }
+
     # ------------------------------------------------------------------ tracks map
 
     def get_tracks_map(self, files: list[str]) -> dict[str, dict[str, Any]]:

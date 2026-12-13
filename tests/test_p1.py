@@ -235,13 +235,16 @@ class TestLyrics(unittest.TestCase):
             return_value={"title": "NoLyrics", "artist": "Nobody", "album": "", "duration": 100.0},
         ), patch("musicdl_tool.lyrics.fetch_lrclib", return_value=None) as m_lr, patch(
             "musicdl_tool.lyrics.fetch_netease_lyrics", return_value=None
-        ) as m_ne:
+        ) as m_ne, patch(
+            "musicdl_tool.lyrics.fetch_qq_lyrics", return_value=None
+        ) as m_qq:
             r1 = lyrics.get_lyrics(flac, fetch_online=True, force=False, save_lrc=True)
             r2 = lyrics.get_lyrics(flac, fetch_online=True, force=False, save_lrc=True)
             self.assertIsNone(r1["lyrics"])
             self.assertIsNone(r2["lyrics"])
             self.assertEqual(m_lr.call_count, 1)
             self.assertEqual(m_ne.call_count, 1)
+            self.assertEqual(m_qq.call_count, 1)
 
 
 class TestPostprocess(unittest.TestCase):

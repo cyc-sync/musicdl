@@ -20,6 +20,16 @@ from mutagen.oggvorbis import OggVorbis
 AUDIO_EXTS = {".flac", ".m4a", ".mp3", ".ogg", ".opus", ".wav", ".dsf", ".ape", ".alac", ".aac"}
 SKIP_DIRS = {"检测报告", "_backup_replaced", ".Spotlight-V100", ".Trashes", "__MACOSX"}
 BACKUP_DIR = Path("/Users/cycle/Agents/musicdl/data/tag_backups")
+ALLOWED_TAG_KEYS = (
+    "title",
+    "artist",
+    "album",
+    "albumartist",
+    "tracknumber",
+    "discnumber",
+    "date",
+    "genre",
+)
 
 JUNK_PATTERNS = [
     re.compile(r"(www\.|\.com|\.cn|\.net|\.cc)", re.I),
@@ -443,5 +453,174 @@ def apply_tag_plan(
         "error_count": len(errors),
         "backup_file": str(backup_file) if backup_file else None,
         "changes": applied,
+        "errors": errors,
+    }
+
+
+def batch_update_tags(
+    items: list[dict[str, Any]],
+    music_dir: str | Path,
+    backup_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Apply multiple tag updates with automatic backup to ``backup_dir``."""
+    root = Path(music_dir).resolve()
+    bdir = Path(backup_dir) if backup_dir else BACKUP_DIR
+    backup_records: list[dict[str, Any]] = []
+    changed_files: list[str] = []
+    errors: list[dict[str, Any]] = []
+
+    for entry in items:
+        if not isinstance(entry, dict):
+            continue
+        rel_file = str(entry.get("file") or "").strip()
+        raw_updates = entry.get("updates")
+        if not rel_file or not isinstance(raw_updates, dict):
+            continue
+        target = (root / rel_file).resolve()
+        try:
+            target.relative_to(root)
+        except ValueError:
+            errors.append({"file": rel_file, "error": "invalid_path"})
+            continue
+        if not target.exists():
+            errors.append({"file": rel_file, "error": "file_not_found"})
+            continue
+
+        filtered = {
+            k: str(v).strip()
+            for k, v in raw_updates.items()
+            if k in ALLOWED_TAG_KEYS and v is not None
+        }
+        if not filtered:
+            continue
+
+        before = read_tags(target)
+        diff = {
+            k: v for k, v in filtered.items()
+            if str(before.get(k, "")).strip() != v
+        }
+        if not diff:
+            continue
+
+        backup_records.append(
+            {
+                "file": rel_file,
+                "before": {k: before.get(k, "") for k in diff},
+                "updates": diff,
+            }
+        )
+        try:
+            write_tags(target, diff)
+            changed_files.append(rel_file)
+        except Exception as exc:
+            errors.append({"file": rel_file, "error": str(exc)})
+            backup_records.pop()
+
+    backup_file: Path | None = None
+    if backup_records:
+        bdir.mkdir(parents=True, exist_ok=True)
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        backup_file = bdir / f"tags_backup_{ts}.json"
+        backup_file.write_text(
+            json.dumps(backup_records, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+
+    return {
+        "changed_count": len(changed_files),
+        "error_count": len(errors),
+        "backup_file": backup_file.name if backup_file else None,
+        "changed_files": changed_files,
+        "errors": errors,
+    }
+
+
+def list_tag_backups(
+    backup_dir: str | Path | None = None,
+    limit: int = 50,
+) -> list[dict[str, Any]]:
+    """List tag backup JSON snapshots newest-first."""
+    bdir = Path(backup_dir) if backup_dir else BACKUP_DIR
+    if not bdir.exists():
+        return []
+    files = sorted(bdir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+    out: list[dict[str, Any]] = []
+    for p in files[: max(1, int(limit))]:
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            records = data if isinstance(data, list) else []
+            preview = [str(r.get("file") or "") for r in records[:10] if isinstance(r, dict)]
+            out.append(
+                {
+                    "name": p.name,
+                    "created_at": datetime.fromtimestamp(p.stat().st_mtime).isoformat(timespec="seconds"),
+                    "count": len(records),
+                    "files": preview,
+                }
+            )
+        except Exception:
+            continue
+    return out
+
+
+def rollback_tag_backup(
+    backup_name: str,
+    music_dir: str | Path,
+    backup_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Restore previous tags recorded in a backup JSON snapshot."""
+    root = Path(music_dir).resolve()
+    bdir = (Path(backup_dir) if backup_dir else BACKUP_DIR).resolve()
+    name = str(backup_name or "").strip()
+    if not name or "/" in name or "\\" in name or ".." in name:
+        raise ValueError("Invalid backup name")
+    backup_path = (bdir / name).resolve()
+    try:
+        backup_path.relative_to(bdir)
+    except ValueError as exc:
+        raise ValueError("Invalid backup path") from exc
+    if not backup_path.exists():
+        raise FileNotFoundError(f"Backup not found: {name}")
+
+    records = json.loads(backup_path.read_text(encoding="utf-8"))
+    if not isinstance(records, list):
+        raise ValueError("Invalid backup format")
+
+    restored_files: list[str] = []
+    errors: list[dict[str, Any]] = []
+    for rec in records:
+        if not isinstance(rec, dict):
+            continue
+        rel_file = str(rec.get("file") or "").strip()
+        before = rec.get("before")
+        if not rel_file or not isinstance(before, dict):
+            continue
+        target = (root / rel_file).resolve()
+        try:
+            target.relative_to(root)
+        except ValueError:
+            errors.append({"file": rel_file, "error": "invalid_path"})
+            continue
+        if not target.exists():
+            errors.append({"file": rel_file, "error": "file_not_found"})
+            continue
+
+        restore_fields = {
+            k: str(v).strip()
+            for k, v in before.items()
+            if k in ALLOWED_TAG_KEYS and v is not None
+        }
+        if not restore_fields:
+            continue
+        try:
+            write_tags(target, restore_fields)
+            restored_files.append(rel_file)
+        except Exception as exc:
+            errors.append({"file": rel_file, "error": str(exc)})
+
+    return {
+        "restored_count": len(restored_files),
+        "error_count": len(errors),
+        "restored_files": restored_files,
         "errors": errors,
     }
