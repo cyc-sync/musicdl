@@ -44,7 +44,7 @@ def run_desktop_app(
         )
         webview.start()
     finally:
-        state.player.shutdown()
+        state.shutdown()
         server.shutdown()
         server.server_close()
 

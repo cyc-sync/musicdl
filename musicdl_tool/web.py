@@ -19,7 +19,9 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from .client import MusicDLClient, PROJECT_ROOT, _sanitize_filename
+from .download_queue import DownloadQueueManager
 from .fake_lossless import DEFAULT_MUSIC_DIR
+from .macos_media import MacOSMediaController
 from .player import (
     AudioPlayer,
     extract_cover,
@@ -64,48 +66,6 @@ _MAX_CACHE_SIZE = 200
 _SEARCH_CACHE: OrderedDict[str, dict[str, Any]] = OrderedDict()
 _SEARCH_CACHE_LOCK = threading.Lock()
 _MANIFEST_LOCK = threading.Lock()
-
-_MAX_JOBS = 100
-_DOWNLOAD_JOBS: OrderedDict[str, dict[str, Any]] = OrderedDict()
-_JOBS_LOCK = threading.Lock()
-
-
-def _job_create(candidate_id: str) -> str:
-    job_id = uuid.uuid4().hex[:16]
-    now = time.time()
-    with _JOBS_LOCK:
-        _DOWNLOAD_JOBS[job_id] = {
-            "job_id": job_id,
-            "candidate_id": candidate_id,
-            "stage": "connecting",
-            "downloaded_bytes": 0,
-            "total_bytes": None,
-            "percent": None,
-            "speed_bps": 0.0,
-            "file": None,
-            "path": None,
-            "played": False,
-            "error": None,
-            "started_at": now,
-            "updated_at": now,
-        }
-        while len(_DOWNLOAD_JOBS) > _MAX_JOBS:
-            _DOWNLOAD_JOBS.popitem(last=False)
-    return job_id
-
-
-def _job_update(job_id: str, **kwargs: Any) -> None:
-    with _JOBS_LOCK:
-        job = _DOWNLOAD_JOBS.get(job_id)
-        if job is not None:
-            job.update(kwargs)
-            job["updated_at"] = time.time()
-
-
-def _job_get(job_id: str) -> dict[str, Any] | None:
-    with _JOBS_LOCK:
-        job = _DOWNLOAD_JOBS.get(job_id)
-        return dict(job) if job is not None else None
 
 
 def _cache_put(entry: dict[str, Any]) -> str:
@@ -266,11 +226,65 @@ class _WebAppState:
         self,
         music_dir: Path,
         manifest_path: Path = DEFAULT_MANIFEST_PATH,
+        download_db_path: Path | None = None,
+        enable_media_controller: bool = True,
     ) -> None:
         self.music_dir = music_dir
         self.manifest_path = manifest_path
         self.player = AudioPlayer(music_dir=music_dir)
         self.playlists = PlaylistStore(music_dir=music_dir)
+        self.downloads = DownloadQueueManager(
+            music_dir=music_dir,
+            db_path=download_db_path,
+            on_complete=self._on_download_complete,
+        )
+        self._last_recent_file: str | None = None
+        self.player.add_listener(self._on_player_event)
+        self.media_controller: MacOSMediaController | None = None
+        if enable_media_controller:
+            self.media_controller = MacOSMediaController(self.player)
+            self.player.add_listener(self.media_controller.on_player_event)
+
+    def _on_player_event(self, event_type: str, snapshot: dict[str, Any]) -> None:
+        if event_type == "track_changed":
+            cur = snapshot.get("current_file")
+            if cur and cur != self._last_recent_file:
+                self._last_recent_file = str(cur)
+                try:
+                    self.playlists.record_recent(str(cur))
+                except Exception:
+                    pass
+
+    def _on_download_complete(self, saved_path: Path, play_after: bool) -> tuple[str, bool]:
+        try:
+            _upsert_manifest_track(self, saved_path)
+        except Exception:
+            pass
+        try:
+            rel = str(saved_path.resolve().relative_to(self.music_dir.resolve()))
+        except ValueError:
+            rel = saved_path.name
+        played = False
+        if play_after:
+            self.player.play(rel)
+            try:
+                self.playlists.record_recent(rel)
+            except Exception:
+                pass
+            played = True
+        return rel, played
+
+    def shutdown(self) -> None:
+        if self.media_controller is not None:
+            try:
+                self.media_controller.shutdown()
+            except Exception:
+                pass
+        try:
+            self.downloads.shutdown()
+        except Exception:
+            pass
+        self.player.shutdown()
 
 
 def _enrich_tracks(files: list[str], state: _WebAppState) -> list[dict[str, Any]]:
@@ -560,11 +574,24 @@ def _make_handler(state: _WebAppState) -> type[BaseHTTPRequestHandler]:
 
                 if path == "/api/download/status":
                     job_id = (qs.get("job_id", [""])[0] or "").strip()
-                    job = _job_get(job_id)
+                    job = state.downloads.get_job(job_id)
                     if job is None:
                         self._send_json({"error": "下载任务不存在或已过期"}, status=HTTPStatus.NOT_FOUND)
                         return
                     self._send_json(job)
+                    return
+
+                if path == "/api/downloads":
+                    try:
+                        limit = min(max(int(qs.get("limit", ["100"])[0] or 100), 1), 500)
+                    except (TypeError, ValueError):
+                        limit = 100
+                    self._send_json(
+                        {
+                            "jobs": state.downloads.list_jobs(limit=limit),
+                            "counts": state.downloads.counts(),
+                        }
+                    )
                     return
 
                 if path == "/api/player/state":
@@ -752,80 +779,55 @@ def _make_handler(state: _WebAppState) -> type[BaseHTTPRequestHandler]:
                         filename = _sanitize_filename(base_name)
 
                     do_play = bool(body.get("play_after", False) or body.get("play_in_foobar", False))
-                    job_id = _job_create(cid)
+                    meta = {
+                        "title": str(song.get("name") or song.get("title") or "").strip(),
+                        "artist": str(song.get("artist") or "").strip(),
+                        "album": str(song.get("album") or "").strip(),
+                        "source": str(song.get("source") or "").strip(),
+                        "quality_label": str(song.get("quality") or song.get("ext") or "").strip(),
+                    }
+                    job = state.downloads.enqueue(
+                        candidate_id=cid,
+                        engine=engine,
+                        song=song,
+                        filename=filename,
+                        play_after=do_play,
+                        meta=meta,
+                    )
+                    self._send_json({"ok": True, "job_id": job["job_id"], "job": job})
+                    return
 
-                    def _run_download() -> None:
-                        last_t = time.monotonic()
-                        last_bytes = 0
-                        speed_ema = 0.0
+                if path == "/api/downloads/retry":
+                    job_id = str(body.get("job_id") or "").strip()
+                    if not job_id:
+                        self._send_json({"error": "缺少 job_id"}, status=HTTPStatus.BAD_REQUEST)
+                        return
+                    try:
+                        job = state.downloads.retry_job(job_id)
+                    except ValueError as exc:
+                        self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                        return
+                    if job is None:
+                        self._send_json({"error": "下载任务不存在"}, status=HTTPStatus.NOT_FOUND)
+                        return
+                    self._send_json({"ok": True, "job": job})
+                    return
 
-                        def _on_progress(downloaded: int, total: int | None) -> None:
-                            nonlocal last_t, last_bytes, speed_ema
-                            now = time.monotonic()
-                            dt = now - last_t
-                            if dt >= 0.2 or (total and downloaded >= total):
-                                inst = (downloaded - last_bytes) / dt if dt > 0 else 0.0
-                                speed_ema = inst if speed_ema <= 0 else (0.6 * speed_ema + 0.4 * inst)
-                                last_t = now
-                                last_bytes = downloaded
-                            pct = round(min(100.0, (downloaded / total) * 100.0), 1) if total and total > 0 else None
-                            _job_update(
-                                job_id,
-                                stage="downloading",
-                                downloaded_bytes=downloaded,
-                                total_bytes=total,
-                                percent=pct,
-                                speed_bps=round(max(0.0, speed_ema), 1),
-                            )
+                if path == "/api/downloads/cancel":
+                    job_id = str(body.get("job_id") or "").strip()
+                    if not job_id:
+                        self._send_json({"error": "缺少 job_id"}, status=HTTPStatus.BAD_REQUEST)
+                        return
+                    job = state.downloads.cancel_job(job_id)
+                    if job is None:
+                        self._send_json({"error": "下载任务不存在"}, status=HTTPStatus.NOT_FOUND)
+                        return
+                    self._send_json({"ok": True, "job": job})
+                    return
 
-                        try:
-                            if engine == "pymusicdl":
-                                saved_path = PyMusicDLClient().download(
-                                    song,
-                                    state.music_dir,
-                                    filename=filename,
-                                    progress_cb=_on_progress,
-                                )
-                            else:
-                                saved_path = MusicDLClient().download(
-                                    song,
-                                    state.music_dir,
-                                    filename=filename,
-                                    embed=True,
-                                    progress_cb=_on_progress,
-                                )
-
-                            try:
-                                _upsert_manifest_track(state, saved_path)
-                            except Exception:
-                                pass
-
-                            played = False
-                            if do_play:
-                                try:
-                                    rel = str(saved_path.resolve().relative_to(state.music_dir.resolve()))
-                                except ValueError:
-                                    rel = saved_path.name
-                                state.player.play(rel)
-                                try:
-                                    state.playlists.record_recent(rel)
-                                except Exception:
-                                    pass
-                                played = True
-
-                            _job_update(
-                                job_id,
-                                stage="done",
-                                percent=100.0,
-                                file=saved_path.name,
-                                path=str(saved_path),
-                                played=played,
-                            )
-                        except Exception as exc:
-                            _job_update(job_id, stage="error", error=str(exc))
-
-                    threading.Thread(target=_run_download, daemon=True).start()
-                    self._send_json({"ok": True, "job_id": job_id})
+                if path == "/api/downloads/clear":
+                    deleted = state.downloads.clear_finished()
+                    self._send_json({"ok": True, "deleted": deleted, "counts": state.downloads.counts()})
                     return
 
                 if path == "/api/play":
@@ -924,6 +926,8 @@ def _make_handler(state: _WebAppState) -> type[BaseHTTPRequestHandler]:
                         device_name=str(raw_dev) if (has_device and raw_dev) else None,
                         clear_device=(has_device and (raw_dev is None or str(raw_dev).strip() == "")),
                         resample_enabled=bool(body["resample_enabled"]) if "resample_enabled" in body else None,
+                        auto_switch_rate=bool(body["auto_switch_rate"]) if "auto_switch_rate" in body else None,
+                        gapless_enabled=bool(body["gapless_enabled"]) if "gapless_enabled" in body else None,
                         target_sample_rate=int(body["target_sample_rate"]) if "target_sample_rate" in body else None,
                         buffer_ms=int(body["buffer_ms"]) if "buffer_ms" in body else None,
                     )
@@ -1099,6 +1103,6 @@ def run_web_server(
     except KeyboardInterrupt:
         print("\n正在停止 MusicDL Studio...")
     finally:
-        state.player.shutdown()
+        state.shutdown()
         server.server_close()
     return 0

@@ -681,6 +681,46 @@ tr:hover td{background:var(--surface-hover)}
 .popover-body{padding:14px 15px;display:flex;flex-direction:column;gap:12px}
 .popover-field label{display:block;font-size:.76rem;color:var(--text2);margin-bottom:5px}
 .popover-field select,.popover-field input[type=number]{width:100%}
+.pb-pill.bit-perfect{
+  background:rgba(16,185,129,.16);border-color:rgba(16,185,129,.45);color:#34d399;font-weight:600;
+}
+.signal-path-box{
+  padding:8px 10px;border-radius:8px;background:rgba(255,255,255,.04);
+  border:1px solid var(--border);font-size:.74rem;line-height:1.5;color:var(--text2);
+}
+.signal-path-box.bp{
+  background:rgba(16,185,129,.09);border-color:rgba(16,185,129,.3);color:#6ee7b7;
+}
+.dl-toggle-btn{position:relative;gap:5px}
+.dl-badge{
+  position:absolute;top:-3px;right:-4px;min-width:16px;height:16px;padding:0 4px;
+  border-radius:999px;background:var(--accent);color:#fff;font-size:.66rem;font-weight:700;
+  display:none;align-items:center;justify-content:center;
+}
+.dl-badge.show{display:inline-flex}
+#download-drawer{
+  position:fixed;top:0;right:0;bottom:var(--player-h);width:390px;max-width:94vw;
+  background:#171923;border-left:1px solid var(--border-strong);
+  box-shadow:-12px 0 38px rgba(0,0,0,.5);z-index:66;
+  display:flex;flex-direction:column;transform:translateX(100%);
+  transition:transform .24s cubic-bezier(.22,1,.36,1);
+}
+#download-drawer.open{transform:translateX(0)}
+.dl-item{
+  padding:10px 12px;border-radius:9px;background:rgba(255,255,255,.03);
+  border:1px solid var(--border);margin-bottom:8px;display:flex;flex-direction:column;gap:6px;
+}
+.dl-item-top{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.dl-item-title{font-size:.84rem;color:var(--text);font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dl-item-sub{font-size:.72rem;color:var(--text3);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dl-stage{font-size:.68rem;padding:2px 7px;border-radius:999px;white-space:nowrap;flex-shrink:0}
+.dl-stage.done{background:rgba(16,185,129,.16);color:#34d399}
+.dl-stage.error,.dl-stage.cancelled{background:rgba(239,68,68,.16);color:#f87171}
+.dl-stage.queued,.dl-stage.connecting,.dl-stage.downloading{background:rgba(99,102,241,.2);color:#a5b4fc}
+.dl-bar{height:4px;border-radius:999px;background:rgba(255,255,255,.08);overflow:hidden}
+.dl-bar > span{display:block;height:100%;background:var(--accent);transition:width .2s}
+.dl-item-foot{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:.72rem;color:var(--text3)}
+.dl-actions{display:flex;align-items:center;gap:6px}
 
 /* Context Menu */
 #ctx-menu{
@@ -833,6 +873,10 @@ tr:hover td{background:var(--surface-hover)}
           <span class="status-dot" id="dotGoServer"></span>
           <span id="txtGoServer">go-music-dl</span>
         </div>
+        <button class="icon-btn sq dl-toggle-btn" id="btnDownloadsToggle" title="下载队列">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+          <span class="dl-badge" id="dlBadge">0</span>
+        </button>
         <button class="icon-btn sq" id="btnRefreshStatus" title="刷新状态与歌单"></button>
       </div>
     </header>
@@ -991,13 +1035,26 @@ tr:hover td{background:var(--surface-hover)}
   <div class="qd-list" id="queueList"></div>
 </aside>
 
+<!-- Slide-Over Download Queue Drawer -->
+<aside id="download-drawer">
+  <div class="qd-head">
+    <h3>下载队列 <span id="dlCount">0</span></h3>
+    <div style="display:flex;align-items:center;gap:6px">
+      <button class="ghost sm" id="btnClearDownloads">清空已完成</button>
+      <button class="icon-btn sq" id="btnCloseDownloads" title="关闭">✕</button>
+    </div>
+  </div>
+  <div class="qd-list" id="downloadList"></div>
+</aside>
+
 <!-- Audio / DSP Settings Popover -->
 <div class="popover-panel" id="dspPopover">
   <div class="popover-head">
-    <span>音频输出与重采样 (DSP)</span>
+    <span>音频输出与信号路径</span>
     <button class="icon-btn sq" id="btnCloseDsp"></button>
   </div>
   <div class="popover-body">
+    <div class="signal-path-box" id="dspSignalPath">信号路径：等待播放…</div>
     <div class="popover-field">
       <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:5px">
         <label for="dspDevice" style="margin:0">输出设备 (CoreAudio)</label>
@@ -1007,7 +1064,17 @@ tr:hover td{background:var(--surface-hover)}
     </div>
     <div class="popover-field">
       <label style="display:flex;align-items:center;gap:7px;cursor:pointer;color:var(--text);margin:0">
-        <input type="checkbox" id="dspResample" checked> 启用重采样 (继承 foobar2000 设置)
+        <input type="checkbox" id="dspAutoRate" checked> 自动切换 DAC 采样率 (Bit-Perfect)
+      </label>
+    </div>
+    <div class="popover-field">
+      <label style="display:flex;align-items:center;gap:7px;cursor:pointer;color:var(--text);margin:0">
+        <input type="checkbox" id="dspGapless" checked> 无缝播放 (Gapless 预解码)
+      </label>
+    </div>
+    <div class="popover-field">
+      <label style="display:flex;align-items:center;gap:7px;cursor:pointer;color:var(--text);margin:0">
+        <input type="checkbox" id="dspResample"> 启用软件重采样
       </label>
     </div>
     <div class="popover-field">
@@ -1016,7 +1083,7 @@ tr:hover td{background:var(--surface-hover)}
         <option value="44100">44.1 kHz</option>
         <option value="48000">48 kHz</option>
         <option value="88200">88.2 kHz</option>
-        <option value="96000" selected>96 kHz (foobar2000 默认)</option>
+        <option value="96000" selected>96 kHz</option>
         <option value="176400">176.4 kHz</option>
         <option value="192000">192 kHz</option>
       </select>
@@ -1987,7 +2054,33 @@ function updatePlayerUI(){
   modeBtn.innerHTML=icon(mm.ico);
   modeBtn.title='播放模式: '+mm.label;
 
-  document.getElementById('btnDspSettings').textContent=playerState.resample_enabled?fmtRate(playerState.target_sample_rate):'直通';
+  const dspBtn=document.getElementById('btnDspSettings');
+  const sp=playerState.signal_path||{};
+  const outRate=playerState.actual_output_rate||sp.actual_output_rate||0;
+  const isBP=!!playerState.bit_perfect;
+  dspBtn.classList.toggle('bit-perfect',isBP);
+  if(isBP&&outRate){
+    dspBtn.textContent='直通 '+fmtRate(outRate);
+  }else if(playerState.resample_enabled){
+    dspBtn.textContent='重采样 '+fmtRate(playerState.target_sample_rate);
+  }else if(outRate){
+    dspBtn.textContent='原生 '+fmtRate(outRate);
+  }else{
+    dspBtn.textContent='Bit-Perfect';
+  }
+  const spEl=document.getElementById('dspSignalPath');
+  if(spEl){
+    spEl.classList.toggle('bp',isBP);
+    if(sp.source_sample_rate||outRate){
+      const bits=sp.source_bits?`${sp.source_bits}bit/`:'';
+      const srcStr=`${bits}${fmtRate(sp.source_sample_rate||0)} ${sp.source_format||''}`.trim();
+      const modeStr=isBP?'直通 (Bit-Perfect)':(sp.resampled?'重采样':'直连');
+      const devStr=sp.device_name?` · ${sp.device_name}`:'';
+      spEl.textContent=`信号路径：${srcStr} → ${modeStr} → ${fmtRate(outRate)}${devStr}`;
+    }else{
+      spEl.textContent='信号路径：等待播放…';
+    }
+  }
 
   const seek=document.getElementById('pbSeek');
   if(!isSeeking){
@@ -2467,6 +2560,8 @@ async function openDspPopover(){
     if(!document.getElementById('dspPopover').classList.contains('open')){stopDspDevicePolling();return;}
     refreshDeviceList(true);
   },3000);
+  document.getElementById('dspAutoRate').checked=playerState.auto_switch_rate!==false;
+  document.getElementById('dspGapless').checked=playerState.gapless_enabled!==false;
   document.getElementById('dspResample').checked=!!playerState.resample_enabled;
   document.getElementById('dspRate').value=String(playerState.target_sample_rate||96000);
   document.getElementById('dspBuffer').value=String(playerState.buffer_ms||474);
@@ -2478,6 +2573,8 @@ document.getElementById('btnCloseDsp').addEventListener('click',closeDspPopover)
 document.getElementById('btnSaveDsp').addEventListener('click',async()=>{
   const body={
     device_name:document.getElementById('dspDevice').value||null,
+    auto_switch_rate:document.getElementById('dspAutoRate').checked,
+    gapless_enabled:document.getElementById('dspGapless').checked,
     resample_enabled:document.getElementById('dspResample').checked,
     target_sample_rate:parseInt(document.getElementById('dspRate').value,10)||96000,
     buffer_ms:parseInt(document.getElementById('dspBuffer').value,10)||474,
@@ -2487,9 +2584,129 @@ document.getElementById('btnSaveDsp').addEventListener('click',async()=>{
     if(r.state) playerState=r.state;
     closeDspPopover();
     updatePlayerUI();
-    toast('音频输出与 DSP 设置已保存','success');
+    toast('音频输出与 Bit-Perfect 设置已保存','success');
   }catch(e){toast('保存失败: '+e.message,'error');}
 });
+
+/* Persistent Download Queue Drawer */
+let dlPollTimer=null;
+const DL_STAGE_LABELS={
+  queued:'排队中',
+  connecting:'连接中',
+  downloading:'下载中',
+  done:'已完成',
+  error:'失败',
+  cancelled:'已取消',
+};
+function renderDownloadsDrawer(data){
+  const jobs=(data&&data.jobs)||[];
+  const counts=(data&&data.counts)||{};
+  const active=counts.active||0;
+  const badge=document.getElementById('dlBadge');
+  if(badge){
+    badge.textContent=String(active);
+    badge.classList.toggle('show',active>0);
+  }
+  const countEl=document.getElementById('dlCount');
+  if(countEl) countEl.textContent=String(counts.total||jobs.length);
+  const listEl=document.getElementById('downloadList');
+  if(!listEl) return;
+  if(!jobs.length){
+    listEl.innerHTML='<div style="padding:32px 16px;text-align:center;color:var(--text3);font-size:.84rem">暂无下载任务</div>';
+    return;
+  }
+  listEl.innerHTML=jobs.map(j=>{
+    const st=j.stage||'queued';
+    const label=DL_STAGE_LABELS[st]||st;
+    const title=j.title||j.filename||j.job_id;
+    const sub=[j.artist,j.source,j.quality_label].filter(Boolean).join(' · ')||j.filename||'';
+    const pct=(j.percent!=null&&isFinite(j.percent))?Math.min(100,Math.max(0,j.percent)):0;
+    const showBar=st==='downloading'||st==='connecting'||st==='queued';
+    const speed=j.speed_bps>0?fmtBytes(j.speed_bps)+'/s':'';
+    const progText=j.total_bytes?`${fmtBytes(j.downloaded_bytes)} / ${fmtBytes(j.total_bytes)}`:(j.downloaded_bytes?fmtBytes(j.downloaded_bytes):'');
+    const infoLeft=st==='error'||st==='cancelled'?(j.error||label):[progText,speed].filter(Boolean).join(' · ')||(st==='done'?(j.file||'已完成'):label);
+    let actions='';
+    if(st==='done'&&j.file){
+      actions=`<button class="ghost sm" data-dl-act="play" data-file="${escapeHtml(j.file)}">播放</button><button class="ghost sm" data-dl-act="reveal" data-file="${escapeHtml(j.file)}">定位</button>`;
+    }else if(st==='error'||st==='cancelled'){
+      actions=`<button class="ghost sm" data-dl-act="retry" data-jid="${escapeHtml(j.job_id)}">重试</button>`;
+    }else if(st==='queued'||st==='connecting'||st==='downloading'){
+      actions=`<button class="ghost sm" data-dl-act="cancel" data-jid="${escapeHtml(j.job_id)}">取消</button>`;
+    }
+    return `<div class="dl-item">
+      <div class="dl-item-top">
+        <div class="dl-item-title">${escapeHtml(title)}</div>
+        <span class="dl-stage ${escapeHtml(st)}">${escapeHtml(label)}</span>
+      </div>
+      <div class="dl-item-sub">${escapeHtml(sub)}</div>
+      ${showBar?`<div class="dl-bar"><span style="width:${pct}%"></span></div>`:''}
+      <div class="dl-item-foot">
+        <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(infoLeft)}</span>
+        <div class="dl-actions">${actions}</div>
+      </div>
+    </div>`;
+  }).join('');
+}
+function stopDlPolling(){
+  if(dlPollTimer){clearInterval(dlPollTimer);dlPollTimer=null;}
+}
+function ensureDlPolling(activeCount){
+  const drawerOpen=document.getElementById('download-drawer')?.classList.contains('open');
+  if(drawerOpen||activeCount>0){
+    if(!dlPollTimer){
+      dlPollTimer=setInterval(()=>refreshDownloads(false),1000);
+    }
+  }else{
+    stopDlPolling();
+  }
+}
+async function refreshDownloads(updateTimer=true){
+  try{
+    const data=await api('/api/downloads');
+    renderDownloadsDrawer(data);
+    if(updateTimer) ensureDlPolling((data.counts&&data.counts.active)||0);
+    else if(!document.getElementById('download-drawer')?.classList.contains('open')&&!((data.counts&&data.counts.active)>0)){
+      stopDlPolling();
+    }
+  }catch(_){}
+}
+document.getElementById('btnDownloadsToggle')?.addEventListener('click',()=>{
+  const drawer=document.getElementById('download-drawer');
+  document.getElementById('queue-drawer')?.classList.remove('open');
+  closeDspPopover();
+  const open=drawer.classList.toggle('open');
+  if(open) refreshDownloads(true);
+  else ensureDlPolling(0);
+});
+document.getElementById('btnCloseDownloads')?.addEventListener('click',()=>{
+  document.getElementById('download-drawer')?.classList.remove('open');
+  ensureDlPolling(0);
+});
+document.getElementById('btnClearDownloads')?.addEventListener('click',async()=>{
+  try{
+    await api('/api/downloads/clear',{method:'POST',body:'{}'});
+    refreshDownloads(true);
+  }catch(e){toast('清理失败: '+e.message,'error');}
+});
+document.getElementById('downloadList')?.addEventListener('click',async(e)=>{
+  const btn=e.target.closest('button[data-dl-act]');
+  if(!btn) return;
+  const act=btn.dataset.dlAct;
+  try{
+    if(act==='retry'){
+      await api('/api/downloads/retry',{method:'POST',body:JSON.stringify({job_id:btn.dataset.jid})});
+      refreshDownloads(true);
+    }else if(act==='cancel'){
+      await api('/api/downloads/cancel',{method:'POST',body:JSON.stringify({job_id:btn.dataset.jid})});
+      refreshDownloads(true);
+    }else if(act==='play'&&btn.dataset.file){
+      await playTrack(btn.dataset.file);
+    }else if(act==='reveal'&&btn.dataset.file){
+      await api('/api/reveal',{method:'POST',body:JSON.stringify({file:btn.dataset.file})});
+    }
+  }catch(err){toast('操作失败: '+err.message,'error');}
+});
+refreshDownloads(true);
 
 /* Keyboard Shortcuts */
 document.addEventListener('keydown',e=>{
@@ -2671,11 +2888,12 @@ async function doDownload(btn){
     const start=await api('/api/download',{method:'POST',body:JSON.stringify({candidate_id:cid,play_after:play})});
     const jobId=start.job_id;
     if(!jobId) throw new Error('未返回下载任务 ID');
+    refreshDownloads(true);
     let finalJob=null;
     while(true){
       await new Promise(r=>setTimeout(r,300));
       const job=await api('/api/download/status?job_id='+encodeURIComponent(jobId));
-      if(job.stage==='done'||job.stage==='error'){finalJob=job;break;}
+      if(job.stage==='done'||job.stage==='error'||job.stage==='cancelled'){finalJob=job;break;}
       let label='正在连接音源...', rightText='--', pct=job.percent;
       if(job.stage==='downloading'){
         label=`下载中 · ${fmtBytes(job.downloaded_bytes||0)} / ${job.total_bytes?fmtBytes(job.total_bytes):'未知大小'} · ${fmtSpeed(job.speed_bps)}`;
@@ -2687,7 +2905,8 @@ async function doDownload(btn){
         <div class="progress-bar-bg"><div class="progress-bar-fill${indet?' indeterminate':''}" style="width:${indet?35:pct}%"></div></div>
       </div>`;
     }
-    if(finalJob.stage==='error') throw new Error(finalJob.error||'下载失败');
+    if(finalJob.stage==='error'||finalJob.stage==='cancelled') throw new Error(finalJob.error||'下载已中断');
+    refreshDownloads(true);
     const fp=escapeHtml(finalJob.path||'');
     resultRow.innerHTML=`<div class="dl-result">
       <span class="badge badge-green">已完成</span>
