@@ -1,0 +1,51 @@
+"""Native macOS desktop window runner for MusicDL Studio (powered by pywebview / WKWebView)."""
+
+from __future__ import annotations
+
+import threading
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+
+from .fake_lossless import DEFAULT_MUSIC_DIR
+from .web import DEFAULT_HOST, DEFAULT_PORT, _WebAppState, _make_handler
+
+
+def run_desktop_app(
+    host: str = DEFAULT_HOST,
+    port: int = DEFAULT_PORT,
+    music_dir: str | Path = DEFAULT_MUSIC_DIR,
+) -> int:
+    import webview
+
+    state = _WebAppState(music_dir=Path(music_dir))
+    handler = _make_handler(state)
+    try:
+        server = ThreadingHTTPServer((host, port), handler)
+    except OSError:
+        server = ThreadingHTTPServer((host, 0), handler)
+
+    actual_port = int(server.server_address[1])
+    url = f"http://{host}:{actual_port}/"
+
+    server_thread = threading.Thread(target=server.serve_forever, daemon=True, name="musicdl-http")
+    server_thread.start()
+
+    print(f"MusicDL Studio Desktop 已启动: {url}")
+    print(f"音乐目录: {state.music_dir}")
+
+    try:
+        webview.create_window(
+            title="MusicDL Studio",
+            url=url,
+            width=1360,
+            height=860,
+            min_size=(960, 640),
+            background_color="#0e1015",
+        )
+        webview.start()
+    finally:
+        state.player.shutdown()
+        server.shutdown()
+        server.server_close()
+
+    return 0
