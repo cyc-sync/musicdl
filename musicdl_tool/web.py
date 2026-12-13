@@ -20,8 +20,10 @@ from urllib.parse import parse_qs, urlparse
 
 from .client import MusicDLClient, PROJECT_ROOT, _sanitize_filename
 from .download_queue import DownloadQueueManager
+from .dsp import EQ_BANDS, EQ_PRESETS
 from .fake_lossless import DEFAULT_MUSIC_DIR
 from .library_db import LibraryIndex
+from .lossless_check import check_lossless
 from .lyrics import get_lyrics as fetch_track_lyrics
 from .macos_media import MacOSMediaController
 from .player import (
@@ -31,6 +33,7 @@ from .player import (
     list_output_devices,
     transcode_wav_stream,
 )
+from .playlist_import import fetch_online_playlist, match_playlist_against_library
 from .playlists import PlaylistStore
 from .postprocess import postprocess_track
 from .pymusicdl_client import PyMusicDLClient
@@ -248,6 +251,14 @@ class _WebAppState:
             on_complete=self._on_download_complete,
         )
         self._last_recent_file: str | None = None
+        self._quality_lock = threading.Lock()
+        self._quality_batch: dict[str, Any] = {
+            "running": False,
+            "done": 0,
+            "total": 0,
+            "current": "",
+            "error": None,
+        }
         self.player.add_listener(self._on_player_event)
         self.media_controller: MacOSMediaController | None = None
         if enable_media_controller:
@@ -615,6 +626,45 @@ def _make_handler(state: _WebAppState) -> type[BaseHTTPRequestHandler]:
                     self._send_json(state.player.get_state())
                     return
 
+                if path == "/api/player/eq-presets":
+                    self._send_json({"bands": list(EQ_BANDS), "presets": EQ_PRESETS})
+                    return
+
+                if path == "/api/playlists/smart":
+                    self._send_json({"playlists": state.library.list_smart_playlists()})
+                    return
+
+                if path == "/api/playlists/smart/get":
+                    sid = (qs.get("id", [""])[0] or "").strip()
+                    tracks = state.library.get_smart_playlist_tracks(sid)
+                    defs = {d[0]: (d[1], d[2]) for d in state.library._smart_playlist_defs()}
+                    if sid not in defs:
+                        self._send_json({"error": "智能歌单不存在"}, status=HTTPStatus.NOT_FOUND)
+                        return
+                    name, desc = defs[sid]
+                    self._send_json(
+                        {
+                            "id": sid,
+                            "name": name,
+                            "description": desc,
+                            "track_count": len(tracks),
+                            "tracks": tracks,
+                        }
+                    )
+                    return
+
+                if path == "/api/quality/summary":
+                    summary = state.library.get_quality_summary()
+                    with state._quality_lock:
+                        summary["batch"] = dict(state._quality_batch)
+                    self._send_json(summary)
+                    return
+
+                if path == "/api/quality/batch/status":
+                    with state._quality_lock:
+                        self._send_json(dict(state._quality_batch))
+                    return
+
                 if path == "/api/player/devices":
                     devices = list_output_devices()
                     self._send_json({"devices": devices})
@@ -948,6 +998,11 @@ def _make_handler(state: _WebAppState) -> type[BaseHTTPRequestHandler]:
                         resample_enabled=bool(body["resample_enabled"]) if "resample_enabled" in body else None,
                         auto_switch_rate=bool(body["auto_switch_rate"]) if "auto_switch_rate" in body else None,
                         gapless_enabled=bool(body["gapless_enabled"]) if "gapless_enabled" in body else None,
+                        exclusive_mode=bool(body["exclusive_mode"]) if "exclusive_mode" in body else None,
+                        replaygain_mode=str(body["replaygain_mode"]) if "replaygain_mode" in body else None,
+                        eq_enabled=bool(body["eq_enabled"]) if "eq_enabled" in body else None,
+                        eq_gains=body["eq_gains"] if "eq_gains" in body else None,
+                        eq_preamp_db=float(body["eq_preamp_db"]) if "eq_preamp_db" in body else None,
                         target_sample_rate=int(body["target_sample_rate"]) if "target_sample_rate" in body else None,
                         buffer_ms=int(body["buffer_ms"]) if "buffer_ms" in body else None,
                     )
@@ -1052,6 +1107,130 @@ def _make_handler(state: _WebAppState) -> type[BaseHTTPRequestHandler]:
                 if path == "/api/playlists/import-foobar":
                     res = state.playlists.import_from_foobar()
                     self._send_json({"ok": True, **res})
+                    return
+
+                if path == "/api/playlists/import-online":
+                    url = str(body.get("url") or "").strip()
+                    if not url:
+                        self._send_json({"error": "请输入歌单链接或 ID"}, status=HTTPStatus.BAD_REQUEST)
+                        return
+                    try:
+                        remote = fetch_online_playlist(url)
+                    except (ValueError, NotImplementedError) as exc:
+                        self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                        return
+                    diff = match_playlist_against_library(remote.get("tracks") or [], state.library)
+                    self._send_json({"ok": True, "playlist": remote, "diff": diff})
+                    return
+
+                if path == "/api/playlists/import-online/apply":
+                    name = str(body.get("name") or "导入的歌单").strip() or "导入的歌单"
+                    local_files = body.get("local_files") if isinstance(body.get("local_files"), list) else []
+                    missing_tracks = body.get("missing_tracks") if isinstance(body.get("missing_tracks"), list) else []
+                    download_missing = bool(body.get("download_missing", False))
+                    created_pl = None
+                    if local_files:
+                        created_pl = state.playlists.create_playlist(name, tracks=[str(f) for f in local_files if f])
+                    queued_count = 0
+                    if download_missing and missing_tracks:
+                        items_copy = list(missing_tracks)
+                        queued_count = len(items_copy)
+
+                        def _queue_missing() -> None:
+                            for t in items_copy:
+                                try:
+                                    title = str(t.get("title") or "").strip()
+                                    artist = str(t.get("artist") or "").strip()
+                                    query = f"{artist} {title}".strip()
+                                    if not query:
+                                        continue
+                                    client = PyMusicDLClient(search_size_per_source=3)
+                                    results = client.search(query)
+                                    if not results:
+                                        continue
+                                    results.sort(
+                                        key=lambda s: (int(s.get("quality_tier") or 0), float(client.score_match(s, query))),
+                                        reverse=True,
+                                    )
+                                    best = results[0]
+                                    base_name = f"{artist} - {title}" if artist and title else (title or artist)
+                                    filename = _sanitize_filename(base_name)
+                                    state.downloads.enqueue(
+                                        candidate_id=f"imp_{uuid.uuid4().hex[:10]}",
+                                        engine="pymusicdl",
+                                        song=best,
+                                        filename=filename,
+                                        play_after=False,
+                                        meta={
+                                            "title": title,
+                                            "artist": artist,
+                                            "album": str(t.get("album") or ""),
+                                            "source": str(best.get("source") or ""),
+                                            "quality_label": str(best.get("quality") or best.get("ext") or ""),
+                                        },
+                                    )
+                                except Exception:
+                                    continue
+
+                        threading.Thread(target=_queue_missing, daemon=True, name="playlist-import-dl").start()
+                    self._send_json({"ok": True, "playlist": created_pl, "queued_missing": queued_count})
+                    return
+
+                if path == "/api/quality/check":
+                    is_batch = bool(body.get("batch", False))
+                    if not is_batch:
+                        file_key = str(body.get("file") or "").strip()
+                        resolved = _resolve_in_music_dir(file_key, state.music_dir)
+                        res = check_lossless(resolved)
+                        verdict = str(res.get("verdict") or "")
+                        cutoff = res.get("cutoff_hz")
+                        try:
+                            rel = str(resolved.relative_to(state.music_dir.resolve()))
+                        except ValueError:
+                            rel = resolved.name
+                        state.library.update_lossless_verdict(rel, verdict, cutoff)
+                        self._send_json({"ok": True, "file": rel, "result": res})
+                        return
+
+                    limit = max(1, min(200, int(body.get("limit") or 30)))
+                    with state._quality_lock:
+                        if state._quality_batch["running"]:
+                            self._send_json({"ok": True, "batch": dict(state._quality_batch)})
+                            return
+                        unchecked = state.library.get_quality_summary()["unchecked_files"][:limit]
+                        state._quality_batch = {
+                            "running": bool(unchecked),
+                            "done": 0,
+                            "total": len(unchecked),
+                            "current": "",
+                            "error": None,
+                        }
+                        snap = dict(state._quality_batch)
+
+                    if unchecked:
+                        def _run_batch() -> None:
+                            for idx, rel in enumerate(unchecked, start=1):
+                                with state._quality_lock:
+                                    state._quality_batch["current"] = rel
+                                try:
+                                    resolved = _resolve_in_music_dir(rel, state.music_dir)
+                                    res = check_lossless(resolved)
+                                    state.library.update_lossless_verdict(
+                                        rel,
+                                        str(res.get("verdict") or ""),
+                                        res.get("cutoff_hz"),
+                                    )
+                                except Exception as exc:
+                                    with state._quality_lock:
+                                        state._quality_batch["error"] = str(exc)
+                                with state._quality_lock:
+                                    state._quality_batch["done"] = idx
+                            with state._quality_lock:
+                                state._quality_batch["running"] = False
+                                state._quality_batch["current"] = ""
+
+                        threading.Thread(target=_run_batch, daemon=True, name="quality-batch").start()
+                    self._send_json({"ok": True, "batch": snap})
                     return
 
                 if path == "/api/reveal":

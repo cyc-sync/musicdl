@@ -840,6 +840,138 @@ class LibraryIndex:
             "tracks": tracks,
         }
 
+    # ------------------------------------------------------------------ smart playlists
+
+    def _smart_playlist_defs(self) -> list[tuple[str, str, str]]:
+        return [
+            ("hires", "Hi-Res 高解析无损", "采样率 > 48kHz 或位深 ≥ 24bit"),
+            ("true_lossless", "已验证真无损", "频谱检测通过的真无损曲目"),
+            ("suspect_fake", "疑似假无损待替换", "频谱截断疑似有损转码的无损文件"),
+            ("missing_tags", "待整理标签", "缺少音轨号/封面/专辑等标签"),
+            ("recent_added", "最近入库 Top 50", "按索引更新时间倒序"),
+        ]
+
+    def get_smart_playlist_tracks(self, smart_id: str) -> list[dict[str, Any]]:
+        with self._lock:
+            if smart_id == "hires":
+                rows = self._conn.execute(
+                    "SELECT * FROM tracks WHERE sample_rate > 48000 OR bits_per_sample >= 24 "
+                    "ORDER BY sample_rate DESC, bits_per_sample DESC, file ASC"
+                ).fetchall()
+            elif smart_id == "true_lossless":
+                rows = self._conn.execute(
+                    "SELECT * FROM tracks WHERE lossless_verdict IN ('lossless', 'true_lossless', 'real_lossless') "
+                    "ORDER BY file ASC"
+                ).fetchall()
+            elif smart_id == "suspect_fake":
+                rows = self._conn.execute(
+                    "SELECT * FROM tracks WHERE lossless_verdict IN ('suspect', 'fake', 'lossy_transcode', 'fake_lossless', 'suspected_fake', 'suspect_fake') "
+                    "ORDER BY lossless_cutoff_hz ASC, file ASC"
+                ).fetchall()
+            elif smart_id == "missing_tags":
+                rows = self._conn.execute(
+                    "SELECT * FROM tracks WHERE issues_json != '[]' AND issues_json != '' "
+                    "ORDER BY file ASC"
+                ).fetchall()
+            elif smart_id == "recent_added":
+                rows = self._conn.execute(
+                    "SELECT * FROM tracks ORDER BY updated_at DESC, file ASC LIMIT 50"
+                ).fetchall()
+            else:
+                return []
+        return [self._row_to_track(r) for r in rows]
+
+    def list_smart_playlists(self) -> list[dict[str, Any]]:
+        result: list[dict[str, Any]] = []
+        with self._lock:
+            counts = {
+                "hires": self._conn.execute(
+                    "SELECT COUNT(*) FROM tracks WHERE sample_rate > 48000 OR bits_per_sample >= 24"
+                ).fetchone()[0],
+                "true_lossless": self._conn.execute(
+                    "SELECT COUNT(*) FROM tracks WHERE lossless_verdict IN ('lossless', 'true_lossless', 'real_lossless')"
+                ).fetchone()[0],
+                "suspect_fake": self._conn.execute(
+                    "SELECT COUNT(*) FROM tracks WHERE lossless_verdict IN ('suspect', 'fake', 'lossy_transcode', 'fake_lossless', 'suspected_fake', 'suspect_fake')"
+                ).fetchone()[0],
+                "missing_tags": self._conn.execute(
+                    "SELECT COUNT(*) FROM tracks WHERE issues_json != '[]' AND issues_json != ''"
+                ).fetchone()[0],
+                "recent_added": min(
+                    50,
+                    self._conn.execute("SELECT COUNT(*) FROM tracks").fetchone()[0],
+                ),
+            }
+        for sid, name, desc in self._smart_playlist_defs():
+            result.append({
+                "id": sid,
+                "name": name,
+                "description": desc,
+                "track_count": int(counts.get(sid, 0)),
+            })
+        return result
+
+    # ------------------------------------------------------------------ quality archive
+
+    def update_lossless_verdict(
+        self,
+        rel_file: str,
+        verdict: str,
+        cutoff_hz: float | None,
+    ) -> None:
+        with self._lock:
+            self._conn.execute(
+                "UPDATE tracks SET lossless_verdict = ?, lossless_cutoff_hz = ?, updated_at = ? WHERE file = ?",
+                (str(verdict or ""), float(cutoff_hz) if cutoff_hz is not None else None, time.time(), rel_file),
+            )
+            self._conn.commit()
+
+    def get_quality_summary(self) -> dict[str, Any]:
+        lossless_exts = {".flac", ".wav", ".alac", ".ape"}
+        true_set = {"lossless", "true_lossless", "real_lossless"}
+        fake_set = {"suspect", "fake", "lossy_transcode", "fake_lossless", "suspected_fake", "suspect_fake"}
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM tracks ORDER BY file ASC").fetchall()
+
+        true_count = 0
+        fake_count = 0
+        unchecked_lossless = 0
+        lossy_count = 0
+        checked_fake: list[dict[str, Any]] = []
+        checked_true: list[dict[str, Any]] = []
+        checked_other: list[dict[str, Any]] = []
+        unchecked_files: list[str] = []
+
+        for r in rows:
+            ext = str(r["ext"] or "").lower()
+            verdict = str(r["lossless_verdict"] or "").strip()
+            if ext not in lossless_exts:
+                lossy_count += 1
+                continue
+            if not verdict:
+                unchecked_lossless += 1
+                unchecked_files.append(str(r["file"]))
+            elif verdict in fake_set:
+                fake_count += 1
+                checked_fake.append(self._row_to_track(r))
+            elif verdict in true_set:
+                true_count += 1
+                checked_true.append(self._row_to_track(r))
+            else:
+                checked_other.append(self._row_to_track(r))
+
+        return {
+            "counts": {
+                "total": len(rows),
+                "true_lossless": true_count,
+                "suspect_fake": fake_count,
+                "unchecked_lossless": unchecked_lossless,
+                "lossy": lossy_count,
+            },
+            "checked_tracks": checked_fake + checked_other + checked_true,
+            "unchecked_files": unchecked_files,
+        }
+
     # ------------------------------------------------------------------ close
 
     def close(self) -> None:

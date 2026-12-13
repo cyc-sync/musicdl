@@ -18,6 +18,7 @@ Usage:
     )
 """
 
+import os
 import sys
 import struct
 import ctypes
@@ -112,6 +113,7 @@ kAudioHardwarePropertyDevices: int = _fourcc("dev#")
 kAudioObjectPropertyName: int = _fourcc("lnam")
 kAudioDevicePropertyNominalSampleRate: int = _fourcc("nsrt")
 kAudioDevicePropertyAvailableNominalSampleRates: int = _fourcc("nsr#")
+kAudioDevicePropertyHogMode: int = _fourcc("hog ")
 kAudioDevicePropertyStreams: int = _fourcc("stm#")
 kAudioObjectPropertyScopeOutput: int = _fourcc("outp")
 kCFStringEncodingUTF8: int = 0x08000100
@@ -561,3 +563,73 @@ def set_device_sample_rate(
         return (False, final_rate, "switch_timeout")
     except Exception as exc:
         return (False, None, f"error:{exc}")
+
+
+def get_device_hog_pid(device_id: int) -> int | None:
+    """Return the PID currently holding exclusive (hog) mode on a device, or -1/None."""
+    try:
+        if not _IS_DARWIN:
+            return None
+        ca, _cf = _load_frameworks()
+        if ca is None:
+            return None
+        _setup_ca_signatures(ca)
+        addr = AudioObjectPropertyAddress(
+            mSelector=kAudioDevicePropertyHogMode,
+            mScope=kAudioObjectPropertyScopeGlobal,
+            mElement=kAudioObjectPropertyElementMain,
+        )
+        pid = ctypes.c_int32(-1)
+        data_size = ctypes.c_uint32(ctypes.sizeof(pid))
+        status = ca.AudioObjectGetPropertyData(
+            ctypes.c_uint32(device_id),
+            ctypes.byref(addr),
+            0,
+            None,
+            ctypes.byref(data_size),
+            ctypes.byref(pid),
+        )
+        if status != 0:
+            return None
+        return int(pid.value)
+    except Exception:
+        return None
+
+
+def set_device_hog_mode(
+    device_name: str | None,
+    exclusive: bool,
+) -> tuple[bool, str]:
+    """Acquire or release CoreAudio exclusive (hog) mode for the given device.
+
+    Returns (success, status_message). Never raises exceptions.
+    """
+    try:
+        if not _IS_DARWIN:
+            return (False, "unsupported_platform")
+        ca, _cf = _load_frameworks()
+        if ca is None:
+            return (False, "unsupported_platform")
+        _setup_ca_signatures(ca)
+        device_id = find_coreaudio_device_id(device_name)
+        if device_id is None:
+            return (False, "device_not_found")
+        addr = AudioObjectPropertyAddress(
+            mSelector=kAudioDevicePropertyHogMode,
+            mScope=kAudioObjectPropertyScopeGlobal,
+            mElement=kAudioObjectPropertyElementMain,
+        )
+        target_pid = ctypes.c_int32(os.getpid() if exclusive else -1)
+        status = ca.AudioObjectSetPropertyData(
+            ctypes.c_uint32(device_id),
+            ctypes.byref(addr),
+            0,
+            None,
+            ctypes.sizeof(target_pid),
+            ctypes.byref(target_pid),
+        )
+        if status != 0:
+            return (False, f"osstatus_{status}")
+        return (True, "acquired" if exclusive else "released")
+    except Exception as exc:
+        return (False, f"error:{exc}")

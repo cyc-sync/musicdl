@@ -751,6 +751,20 @@ tr:hover td{background:var(--surface-hover)}
 .np-lyric-src{font-size:.68rem;padding:2px 7px;border-radius:999px;background:rgba(255,255,255,.08);color:rgba(255,255,255,.72)}
 .lyric-trans{font-size:.84rem;color:rgba(255,255,255,.52);margin-top:2px;font-weight:400}
 .lyric-line.active .lyric-trans{color:rgba(255,255,255,.78)}
+.popover-panel{max-height:calc(100vh - var(--player-h) - 24px);overflow-y:auto}
+.eq-grid{display:grid;grid-template-columns:repeat(5,1fr);gap:6px;margin-top:6px}
+.eq-band{display:flex;flex-direction:column;align-items:center;gap:2px;font-size:.64rem;color:var(--text3)}
+.eq-band input[type=range]{width:100%;margin:0}
+.q-cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px;margin-bottom:14px}
+.q-card{background:rgba(255,255,255,.04);border:1px solid var(--border);border-radius:10px;padding:12px 14px}
+.q-card-num{font-size:1.35rem;font-weight:700;color:var(--text);font-variant-numeric:tabular-nums}
+.q-card-lbl{font-size:.73rem;color:var(--text3);margin-top:2px}
+.q-card.ok .q-card-num{color:#34d399}
+.q-card.warn .q-card-num{color:#fbbf24}
+.q-card.bad .q-card-num{color:#f87171}
+.imp-diff-list{max-height:240px;overflow-y:auto;border:1px solid var(--border);border-radius:8px;padding:6px;background:rgba(0,0,0,.18)}
+.imp-row{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:5px 8px;border-radius:6px;font-size:.78rem}
+.imp-row:nth-child(odd){background:rgba(255,255,255,.02)}
 
 /* Context Menu */
 #ctx-menu{
@@ -870,12 +884,20 @@ tr:hover td{background:var(--surface-hover)}
         <span class="nav-label">标签整理</span>
         <span class="nav-badge" id="navBadgeFlagged" style="display:none">0</span>
       </div>
+      <div class="nav-item" data-view="quality">
+        <span class="nav-ico"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3l7 4v5c0 5-3.5 8.5-7 9-3.5-.5-7-4-7-9V7l7-4z"/><polyline points="9 12 11 14 15 10"/></svg></span>
+        <span class="nav-label">质量档案</span>
+      </div>
     </nav>
+
+    <div class="nav-section-label"><span>智能歌单</span></div>
+    <div id="smartPlaylistNavList"></div>
 
     <div class="nav-section-label">
       <span>创建的歌单</span>
       <span class="nav-section-ops">
         <button id="btnNewPlaylist" title="新建歌单"></button>
+        <button id="btnImportOnline" title="从网易云链接导入歌单" style="font-size:12px">⬇</button>
         <button id="btnImportFoobar" title="从 foobar2000 导入歌单"></button>
       </span>
     </div>
@@ -1015,6 +1037,20 @@ tr:hover td{background:var(--surface-hover)}
         <div class="media-grid" id="artistGrid"></div>
       </section>
 
+      <!-- View 6: Quality Archive -->
+      <section class="view-panel" id="view-quality">
+        <div class="view-header-row">
+          <h2 class="view-title">无损质量档案</h2>
+          <div style="display:flex;align-items:center;gap:8px">
+            <span id="qualityBatchText" style="font-size:.76rem;color:var(--text3)"></span>
+            <button class="primary sm pill-btn" id="btnQualityBatch">批量检测未检无损</button>
+            <button class="glass sm" id="btnQualityRefresh">刷新</button>
+          </div>
+        </div>
+        <div class="q-cards" id="qualityCards"></div>
+        <div class="table-wrap" id="qualityTable" style="flex:1;min-height:0"></div>
+      </section>
+
       <!-- View 3: Tag Management -->
       <section class="view-panel" id="view-tags">
         <div class="view-header-row">
@@ -1142,6 +1178,38 @@ tr:hover td{background:var(--surface-hover)}
     </div>
     <div class="popover-field">
       <label style="display:flex;align-items:center;gap:7px;cursor:pointer;color:var(--text);margin:0">
+        <input type="checkbox" id="dspExclusive"> 独占模式 (CoreAudio Hog)
+      </label>
+    </div>
+    <div class="popover-field">
+      <label for="dspReplayGain">ReplayGain 响度均衡</label>
+      <select id="dspReplayGain">
+        <option value="off">关闭</option>
+        <option value="track">按曲目 (Track)</option>
+        <option value="album">按专辑 (Album)</option>
+      </select>
+    </div>
+    <div class="popover-field">
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:5px">
+        <label style="display:flex;align-items:center;gap:7px;cursor:pointer;color:var(--text);margin:0">
+          <input type="checkbox" id="dspEqEnabled"> 10 段均衡器 (EQ)
+        </label>
+        <select id="dspEqPreset" style="width:120px;padding:2px 6px;font-size:.72rem">
+          <option value="">预设...</option>
+          <option value="flat">平直</option>
+          <option value="bass_boost">低音增强</option>
+          <option value="vocal">人声突出</option>
+          <option value="treble_boost">高音增强</option>
+          <option value="acoustic">原声</option>
+          <option value="electronic">电子</option>
+          <option value="classical">古典</option>
+          <option value="loudness">响度</option>
+        </select>
+      </div>
+      <div class="eq-grid" id="dspEqSliders"></div>
+    </div>
+    <div class="popover-field">
+      <label style="display:flex;align-items:center;gap:7px;cursor:pointer;color:var(--text);margin:0">
         <input type="checkbox" id="dspResample"> 启用软件重采样
       </label>
     </div>
@@ -1162,6 +1230,27 @@ tr:hover td{background:var(--surface-hover)}
     </div>
     <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:4px">
       <button class="primary sm pill-btn" id="btnSaveDsp">应用设置</button>
+    </div>
+  </div>
+</div>
+
+<!-- Online Playlist Import Modal -->
+<div class="modal-backdrop" id="importOnlineModal">
+  <div class="modal-card" style="max-width:560px">
+    <div class="modal-head">
+      <h3>导入在线歌单 (网易云)</h3>
+      <button type="button" class="icon-btn sq" id="btnCloseImportOnline">✕</button>
+    </div>
+    <div class="modal-body" style="display:flex;flex-direction:column;gap:12px">
+      <div style="display:flex;gap:8px">
+        <input type="text" id="importOnlineUrl" placeholder="粘贴网易云歌单链接或歌单 ID..." style="flex:1">
+        <button type="button" class="primary sm pill-btn" id="btnParseOnlinePl">解析歌单</button>
+      </div>
+      <div id="importOnlineResult" style="font-size:.82rem;color:var(--text2)">粘贴链接后将自动与本地曲库比对差异。</div>
+    </div>
+    <div class="modal-foot" id="importOnlineFoot" style="display:none;justify-content:flex-end;gap:8px">
+      <button type="button" class="glass sm" id="btnApplyOnlineLocal">仅导入本地已有</button>
+      <button type="button" class="primary sm pill-btn" id="btnApplyOnlineAll">创建歌单并下载缺失</button>
     </div>
   </div>
 </div>
@@ -1550,10 +1639,15 @@ function updateNavActive(){
     if(currentView==='collection'&&activePlaylistId&&activePlaylistId.startsWith('__artist__')&&v==='artists') isAct=true;
     el.classList.toggle('active',isAct);
   });
+  document.querySelectorAll('#smartPlaylistNavList .nav-item').forEach(el=>{
+    const isAct=(currentView==='collection'&&activePlaylistId==='__smart__:'+el.dataset.smartId);
+    el.classList.toggle('active',isAct);
+  });
 }
 
 let activeAlbumRef=null;
 let activeArtistRef=null;
+let activeSmartId=null;
 function switchView(view,plid=null){
   currentView=view;
   if(plid) activePlaylistId=plid;
@@ -1563,9 +1657,168 @@ function switchView(view,plid=null){
   if(view==='collection') loadActiveCollection();
   if(view==='albums') loadAlbumsView();
   if(view==='artists') loadArtistsView();
+  if(view==='quality') loadQualityView();
   if(view==='tags'&&!libLoaded){libLoaded=true;loadLibrary();}
   if(view==='search'&&!lastSearchData) renderSearchEmptyState();
 }
+
+async function loadSmartPlaylists(){
+  const box=document.getElementById('smartPlaylistNavList');
+  if(!box) return;
+  try{
+    const r=await api('/api/playlists/smart');
+    const items=r.playlists||[];
+    box.innerHTML=items.map(p=>`<div class="nav-item" data-smart-id="${escapeHtml(p.id)}" title="${escapeHtml(p.description||'')}">
+      <span class="nav-ico" style="font-size:12px">✦</span>
+      <span class="nav-label">${escapeHtml(p.name)}</span>
+      <span class="nav-count">${p.track_count||0}</span>
+    </div>`).join('');
+    updateNavActive();
+  }catch(_){}
+}
+document.getElementById('smartPlaylistNavList')?.addEventListener('click',e=>{
+  const item=e.target.closest('.nav-item[data-smart-id]');
+  if(!item) return;
+  activeSmartId=item.dataset.smartId;
+  switchView('collection','__smart__:'+activeSmartId);
+});
+
+let qualityPollTimer=null;
+function stopQualityPolling(){
+  if(qualityPollTimer){clearInterval(qualityPollTimer);qualityPollTimer=null;}
+}
+async function loadQualityView(){
+  const cards=document.getElementById('qualityCards');
+  const tbl=document.getElementById('qualityTable');
+  const batchTxt=document.getElementById('qualityBatchText');
+  if(!cards||!tbl) return;
+  try{
+    const r=await api('/api/quality/summary');
+    const c=r.counts||{};
+    cards.innerHTML=`
+      <div class="q-card ok"><div class="q-card-num">${c.true_lossless||0}</div><div class="q-card-lbl">已验证真无损</div></div>
+      <div class="q-card bad"><div class="q-card-num">${c.suspect_fake||0}</div><div class="q-card-lbl">疑似假无损</div></div>
+      <div class="q-card warn"><div class="q-card-num">${c.unchecked_lossless||0}</div><div class="q-card-lbl">待检测无损</div></div>
+      <div class="q-card"><div class="q-card-num">${c.lossy||0}</div><div class="q-card-lbl">有损格式</div></div>`;
+    const b=r.batch||{};
+    if(b.running){
+      batchTxt.textContent=`检测中 ${b.done||0}/${b.total||0}...`;
+      if(!qualityPollTimer){
+        qualityPollTimer=setInterval(()=>loadQualityView(),1200);
+      }
+    }else{
+      batchTxt.textContent=b.total?`最近完成 ${b.done||0}/${b.total}`:'';
+      stopQualityPolling();
+    }
+    const rows=r.checked_tracks||[];
+    if(!rows.length){
+      tbl.innerHTML='<div style="padding:36px;text-align:center;color:var(--text3)">暂无已检测的无损曲目，点击右上角「批量检测未检无损」开始体检。</div>';
+      return;
+    }
+    tbl.innerHTML=`<table class="data-table"><thead><tr><th>曲目</th><th>歌手</th><th>格式</th><th>判定</th><th>截止频率</th><th>操作</th></tr></thead><tbody>`+
+      rows.map(t=>{
+        const v=String(t.lossless_verdict||'');
+        const isFake=/suspect|fake|transcode/i.test(v);
+        const badge=isFake?'<span class="badge" style="background:rgba(239,68,68,.18);color:#f87171">疑似假无损</span>':'<span class="badge badge-green">真无损</span>';
+        const hz=t.lossless_cutoff_hz?`${(t.lossless_cutoff_hz/1000).toFixed(1)} kHz`:'--';
+        const qStr=[t.artist,t.title].filter(Boolean).join(' ')||t.file;
+        return `<tr>
+          <td>${escapeHtml(t.title||t.file)}</td>
+          <td>${escapeHtml(t.artist||'--')}</td>
+          <td>${escapeHtml((t.ext||'').replace(/^\./,'').toUpperCase())}</td>
+          <td>${badge}</td>
+          <td>${hz}</td>
+          <td>${isFake?`<button class="ghost sm" data-q-search="${escapeHtml(qStr)}">一键搜真无损</button>`:''}</td>
+        </tr>`;
+      }).join('')+`</tbody></table>`;
+  }catch(e){
+    tbl.innerHTML=`<div style="padding:36px;text-align:center;color:#f87171">加载失败: ${escapeHtml(e.message)}</div>`;
+  }
+}
+document.getElementById('qualityTable')?.addEventListener('click',e=>{
+  const btn=e.target.closest('button[data-q-search]');
+  if(!btn) return;
+  const q=btn.dataset.qSearch||'';
+  if(!q) return;
+  switchView('search');
+  const inp=document.getElementById('searchQuery');
+  if(inp) inp.value=q;
+  document.getElementById('btnRunSearch')?.click();
+});
+document.getElementById('btnQualityRefresh')?.addEventListener('click',loadQualityView);
+document.getElementById('btnQualityBatch')?.addEventListener('click',async()=>{
+  try{
+    await api('/api/quality/check',{method:'POST',body:JSON.stringify({batch:true,limit:30})});
+    loadQualityView();
+    toast('已启动批量无损检测（每批最多 30 首）','success');
+  }catch(e){toast('启动失败: '+e.message,'error');}
+});
+loadSmartPlaylists();
+
+/* Online Playlist Import Modal */
+let parsedOnlineData=null;
+function closeImportOnlineModal(){
+  document.getElementById('importOnlineModal')?.classList.remove('open');
+}
+document.getElementById('btnImportOnline')?.addEventListener('click',()=>{
+  parsedOnlineData=null;
+  document.getElementById('importOnlineResult').textContent='粘贴链接后将自动与本地曲库比对差异。';
+  document.getElementById('importOnlineFoot').style.display='none';
+  document.getElementById('importOnlineModal')?.classList.add('open');
+});
+document.getElementById('btnCloseImportOnline')?.addEventListener('click',closeImportOnlineModal);
+document.getElementById('btnParseOnlinePl')?.addEventListener('click',async()=>{
+  const url=(document.getElementById('importOnlineUrl')?.value||'').trim();
+  const resBox=document.getElementById('importOnlineResult');
+  const foot=document.getElementById('importOnlineFoot');
+  if(!url){toast('请输入歌单链接或 ID','error');return;}
+  resBox.innerHTML='<span class="spinner"></span> 正在解析并比对本地曲库...';
+  foot.style.display='none';
+  try{
+    const r=await api('/api/playlists/import-online',{method:'POST',body:JSON.stringify({url})});
+    parsedOnlineData=r;
+    const pl=r.playlist||{};
+    const d=r.diff||{};
+    const items=(d.items||[]).slice(0,80);
+    resBox.innerHTML=`
+      <div style="margin-bottom:8px;font-weight:600;color:var(--text)">${escapeHtml(pl.name||'歌单')} · 共 ${d.total||0} 首（本地已有 <span style="color:#34d399">${d.matched_count||0}</span> 首，缺失 <span style="color:#fbbf24">${d.missing_count||0}</span> 首）</div>
+      <div class="imp-diff-list">${items.map(it=>`<div class="imp-row">
+        <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(it.artist?`${it.artist} - ${it.title}`:it.title)}</span>
+        <span class="badge ${it.status==='local'?'badge-green':''}" style="${it.status==='missing'?'background:rgba(245,158,11,.18);color:#fbbf24':''}">${it.status==='local'?'已有':'缺失'}</span>
+      </div>`).join('')}</div>`;
+    foot.style.display='flex';
+  }catch(e){
+    resBox.innerHTML=`<span style="color:#f87171">解析失败: ${escapeHtml(e.message)}</span>`;
+  }
+});
+async function applyOnlineImport(downloadMissing){
+  if(!parsedOnlineData) return;
+  const pl=parsedOnlineData.playlist||{};
+  const d=parsedOnlineData.diff||{};
+  const localFiles=(d.matched||[]).map(x=>x.local_file).filter(Boolean);
+  const missingTracks=d.missing||[];
+  try{
+    const r=await api('/api/playlists/import-online/apply',{
+      method:'POST',
+      body:JSON.stringify({
+        name:pl.name||'导入的歌单',
+        local_files:localFiles,
+        missing_tracks:missingTracks,
+        download_missing:downloadMissing,
+      }),
+    });
+    closeImportOnlineModal();
+    await loadPlaylists();
+    if(downloadMissing&&r.queued_missing){
+      refreshDownloads(true);
+      toast(`已创建歌单，正在后台搜索并加入 ${r.queued_missing} 首缺失曲目`,'success');
+    }else{
+      toast('已导入本地已有曲目到新歌单','success');
+    }
+  }catch(e){toast('导入失败: '+e.message,'error');}
+}
+document.getElementById('btnApplyOnlineLocal')?.addEventListener('click',()=>applyOnlineImport(false));
+document.getElementById('btnApplyOnlineAll')?.addEventListener('click',()=>applyOnlineImport(true));
 
 async function loadAlbumsView(){
   const grid=document.getElementById('albumGrid');
@@ -1843,6 +2096,13 @@ async function loadActiveCollection(){
       extraBtn.innerHTML='← 返回专辑';
       extraBtn.style.display='inline-flex';
       extraBtn.onclick=()=>switchView('albums');
+    }else if(activePlaylistId.startsWith('__smart__:')&&activeSmartId){
+      const r=await api('/api/playlists/smart/get?id='+encodeURIComponent(activeSmartId));
+      tracks=r.tracks||[];
+      title=r.name||'智能歌单';
+      kicker='智能歌单';
+      metaExtra=r.description||'';
+      setHeroCover(tracks,'playlist');
     }else if(activePlaylistId.startsWith('__artist__:')&&activeArtistRef){
       const qs=new URLSearchParams({name:activeArtistRef});
       const r=await api('/api/library/artist?'+qs.toString());
@@ -2771,10 +3031,47 @@ async function openDspPopover(){
   },3000);
   document.getElementById('dspAutoRate').checked=playerState.auto_switch_rate!==false;
   document.getElementById('dspGapless').checked=playerState.gapless_enabled!==false;
+  document.getElementById('dspExclusive').checked=!!playerState.exclusive_mode;
+  document.getElementById('dspReplayGain').value=String(playerState.replaygain_mode||'off');
+  document.getElementById('dspEqEnabled').checked=!!playerState.eq_enabled;
+  renderEqSliders(playerState.eq_gains||[0,0,0,0,0,0,0,0,0,0]);
   document.getElementById('dspResample').checked=!!playerState.resample_enabled;
   document.getElementById('dspRate').value=String(playerState.target_sample_rate||96000);
   document.getElementById('dspBuffer').value=String(playerState.buffer_ms||474);
 }
+const EQ_BAND_LABELS=['31','62','125','250','500','1k','2k','4k','8k','16k'];
+let eqPresetsCache=null;
+function renderEqSliders(gains){
+  const box=document.getElementById('dspEqSliders');
+  if(!box) return;
+  const g=(Array.isArray(gains)&&gains.length===10)?gains:[0,0,0,0,0,0,0,0,0,0];
+  box.innerHTML=EQ_BAND_LABELS.map((lbl,i)=>`<div class="eq-band">
+    <input type="range" min="-12" max="12" step="0.5" value="${Number(g[i])||0}" data-eq-idx="${i}">
+    <span>${lbl}</span>
+  </div>`).join('');
+}
+function readEqSliders(){
+  const vals=[0,0,0,0,0,0,0,0,0,0];
+  document.querySelectorAll('#dspEqSliders input[data-eq-idx]').forEach(inp=>{
+    const idx=parseInt(inp.dataset.eqIdx,10);
+    if(idx>=0&&idx<10) vals[idx]=parseFloat(inp.value)||0;
+  });
+  return vals;
+}
+document.getElementById('dspEqPreset')?.addEventListener('change',async e=>{
+  const key=e.target.value;
+  if(!key) return;
+  try{
+    if(!eqPresetsCache){
+      const r=await api('/api/player/eq-presets');
+      eqPresetsCache=r.presets||{};
+    }
+    if(eqPresetsCache[key]){
+      renderEqSliders(eqPresetsCache[key]);
+      document.getElementById('dspEqEnabled').checked=key!=='flat';
+    }
+  }catch(_){}
+});
 document.getElementById('btnDspSettings').addEventListener('click',openDspPopover);
 document.getElementById('pbSignal').addEventListener('click',openDspPopover);
 document.getElementById('btnRefreshDevices').addEventListener('click',()=>refreshDeviceList(true));
@@ -2784,6 +3081,10 @@ document.getElementById('btnSaveDsp').addEventListener('click',async()=>{
     device_name:document.getElementById('dspDevice').value||null,
     auto_switch_rate:document.getElementById('dspAutoRate').checked,
     gapless_enabled:document.getElementById('dspGapless').checked,
+    exclusive_mode:document.getElementById('dspExclusive').checked,
+    replaygain_mode:document.getElementById('dspReplayGain').value||'off',
+    eq_enabled:document.getElementById('dspEqEnabled').checked,
+    eq_gains:readEqSliders(),
     resample_enabled:document.getElementById('dspResample').checked,
     target_sample_rate:parseInt(document.getElementById('dspRate').value,10)||96000,
     buffer_ms:parseInt(document.getElementById('dspBuffer').value,10)||474,
@@ -2793,7 +3094,7 @@ document.getElementById('btnSaveDsp').addEventListener('click',async()=>{
     if(r.state) playerState=r.state;
     closeDspPopover();
     updatePlayerUI();
-    toast('音频输出与 Bit-Perfect 设置已保存','success');
+    toast('音频输出与 DSP 设置已保存','success');
   }catch(e){toast('保存失败: '+e.message,'error');}
 });
 

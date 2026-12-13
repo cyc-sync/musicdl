@@ -27,6 +27,13 @@ from mutagen.oggvorbis import OggVorbis
 
 from . import coreaudio
 from .client import PROJECT_ROOT
+from .dsp import (
+    VALID_REPLAYGAIN_MODES,
+    EqualizerGraph,
+    apply_gain_soft_clip,
+    db_to_linear,
+    read_replaygain_db,
+)
 from .tags import read_tags
 
 DEFAULT_PLAYER_STATE_PATH = PROJECT_ROOT / "data" / "player_state.json"
@@ -41,6 +48,11 @@ _DEFAULT_CONFIG: dict[str, Any] = {
     "target_sample_rate": 96000,
     "auto_switch_rate": True,
     "gapless_enabled": True,
+    "exclusive_mode": False,
+    "replaygain_mode": "off",
+    "eq_enabled": False,
+    "eq_gains": [0.0] * 10,
+    "eq_preamp_db": 0.0,
     "buffer_ms": 474,
     "volume": 0.75,
     "muted": False,
@@ -455,6 +467,7 @@ class AudioPlayer:
         self._actual_output_rate = 0
         self._active_device_name: str | None = None
         self._bit_perfect = False
+        self._active_replaygain_db: float | None = None
         self._signal_path: dict[str, Any] = {}
         self._start_offset = 0.0
         self._played_frames = 0
@@ -515,6 +528,9 @@ class AudioPlayer:
         device_name: str | None,
         bit_perfect: bool,
         is_dsf: bool,
+        exclusive_mode: bool = False,
+        eq_enabled: bool = False,
+        replaygain_db: float | None = None,
     ) -> dict[str, Any]:
         return {
             "source_format": resolved.suffix.lstrip(".").upper(),
@@ -524,6 +540,9 @@ class AudioPlayer:
             "actual_output_rate": int(actual_rate or 0),
             "device_name": device_name,
             "bit_perfect": bool(bit_perfect),
+            "exclusive_mode": bool(exclusive_mode),
+            "eq_enabled": bool(eq_enabled),
+            "replaygain_db": round(float(replaygain_db), 2) if replaygain_db is not None else None,
         }
 
     def _peek_next_queue_item(self) -> tuple[int | None, str | None, bool, int]:
@@ -587,6 +606,16 @@ class AudioPlayer:
                 self._config["resample_enabled"] = bool(self._config["resample_enabled"])
                 self._config["auto_switch_rate"] = bool(self._config.get("auto_switch_rate", True))
                 self._config["gapless_enabled"] = bool(self._config.get("gapless_enabled", True))
+                self._config["exclusive_mode"] = bool(self._config.get("exclusive_mode", False))
+                rg_mode = str(self._config.get("replaygain_mode") or "off").lower()
+                self._config["replaygain_mode"] = rg_mode if rg_mode in VALID_REPLAYGAIN_MODES else "off"
+                self._config["eq_enabled"] = bool(self._config.get("eq_enabled", False))
+                raw_eq = self._config.get("eq_gains")
+                if isinstance(raw_eq, list) and len(raw_eq) == 10:
+                    self._config["eq_gains"] = [round(max(-12.0, min(12.0, float(x))), 2) for x in raw_eq]
+                else:
+                    self._config["eq_gains"] = [0.0] * 10
+                self._config["eq_preamp_db"] = round(max(-12.0, min(12.0, float(self._config.get("eq_preamp_db") or 0.0))), 2)
                 self._config["target_sample_rate"] = int(self._config["target_sample_rate"] or 96000)
                 self._config["buffer_ms"] = int(min(2000, max(50, int(self._config["buffer_ms"] or 474))))
         except Exception:
@@ -692,6 +721,8 @@ class AudioPlayer:
         container: av.container.InputContainer | None = None
         stream: sd.OutputStream | None = None
         resampler: av.AudioResampler | None = None
+        eq_graph: EqualizerGraph | None = None
+        hog_acquired_dev: str | None = None
         pcm_queue: queue.Queue[Any] = queue.Queue(maxsize=32)
         eof_event = threading.Event()
         decode_done = threading.Event()
@@ -731,7 +762,31 @@ class AudioPlayer:
             actual_rate = _pick_supported_samplerate(device_index, device_info, desired_rate)
             buffer_ms = int(min(2000, max(50, int(cfg.get("buffer_ms") or 474))))
             active_dev_name = device_info["name"] if device_info else None
-            bit_perfect = (not cfg.get("resample_enabled")) and (actual_rate == src_rate) and (not is_dsf)
+
+            if cfg.get("exclusive_mode", False):
+                ok_hog, _hog_status = coreaudio.set_device_hog_mode(active_dev_name, True)
+                if ok_hog:
+                    hog_acquired_dev = active_dev_name
+
+            eq_graph = (
+                EqualizerGraph(
+                    actual_rate,
+                    cfg.get("eq_gains") or [0.0] * 10,
+                    float(cfg.get("eq_preamp_db") or 0.0),
+                )
+                if cfg.get("eq_enabled", False)
+                else None
+            )
+            rg_mode = str(cfg.get("replaygain_mode") or "off")
+            rg_db = read_replaygain_db(resolved, rg_mode) if rg_mode != "off" else None
+            rg_linear = db_to_linear(rg_db) if rg_db is not None else None
+            dsp_active = bool((eq_graph is not None and eq_graph.is_active) or rg_db is not None)
+            bit_perfect = (
+                (not cfg.get("resample_enabled"))
+                and (actual_rate == src_rate)
+                and (not is_dsf)
+                and (not dsp_active)
+            )
 
             with self._lock:
                 if gen != self._gen:
@@ -741,6 +796,7 @@ class AudioPlayer:
                 self._source_rate = src_rate
                 self._actual_output_rate = actual_rate
                 self._active_device_name = active_dev_name
+                self._active_replaygain_db = rg_db
                 self._bit_perfect = bit_perfect
                 self._signal_path = self._build_signal_path(
                     resolved,
@@ -750,6 +806,9 @@ class AudioPlayer:
                     active_dev_name,
                     bit_perfect,
                     is_dsf,
+                    exclusive_mode=bool(hog_acquired_dev),
+                    eq_enabled=bool(eq_graph is not None and eq_graph.is_active),
+                    replaygain_db=rg_db,
                 )
                 ready_snap = self._snapshot_locked()
             self._emit_event("playback_ready", ready_snap)
@@ -894,8 +953,13 @@ class AudioPlayer:
                         continue
                     for rframe in resampled:
                         arr = _frame_to_stereo_float32(rframe)
-                        if arr.size > 0 and not _put_chunk(arr):
-                            break
+                        if arr.size > 0:
+                            if eq_graph is not None and eq_graph.is_active:
+                                arr = eq_graph.process(arr)
+                            if rg_linear is not None and arr.size > 0:
+                                arr = apply_gain_soft_clip(arr, rg_linear)
+                            if arr.size > 0 and not _put_chunk(arr):
+                                break
 
                 if stop_ev.is_set():
                     break
@@ -904,8 +968,13 @@ class AudioPlayer:
                 if flushed:
                     for rframe in flushed:
                         arr = _frame_to_stereo_float32(rframe)
-                        if arr.size > 0 and not _put_chunk(arr):
-                            break
+                        if arr.size > 0:
+                            if eq_graph is not None and eq_graph.is_active:
+                                arr = eq_graph.process(arr)
+                            if rg_linear is not None and arr.size > 0:
+                                arr = apply_gain_soft_clip(arr, rg_linear)
+                            if arr.size > 0 and not _put_chunk(arr):
+                                break
 
                 if stop_ev.is_set():
                     break
@@ -952,7 +1021,14 @@ class AudioPlayer:
                                     elif next_stream.duration and next_stream.time_base:
                                         next_dur = float(next_stream.duration * next_stream.time_base)
                                     next_bits = int(next_meta.get("bits_per_sample") or 0)
-                                    next_bp = (not cfg.get("resample_enabled")) and (actual_rate == next_src_rate) and (not next_is_dsf)
+                                    next_rg_db = read_replaygain_db(next_resolved, rg_mode) if rg_mode != "off" else None
+                                    next_dsp_active = bool((eq_graph is not None and eq_graph.is_active) or next_rg_db is not None)
+                                    next_bp = (
+                                        (not cfg.get("resample_enabled"))
+                                        and (actual_rate == next_src_rate)
+                                        and (not next_is_dsf)
+                                        and (not next_dsp_active)
+                                    )
                                     next_sp = self._build_signal_path(
                                         next_resolved,
                                         next_src_rate,
@@ -961,6 +1037,9 @@ class AudioPlayer:
                                         active_dev_name,
                                         next_bp,
                                         next_is_dsf,
+                                        exclusive_mode=bool(hog_acquired_dev),
+                                        eq_enabled=bool(eq_graph is not None and eq_graph.is_active),
+                                        replaygain_db=next_rg_db,
                                     )
                                     boundary = _TrackBoundary(
                                         rel_path=next_rel,
@@ -984,6 +1063,8 @@ class AudioPlayer:
                                         audio_stream = next_stream
                                         src_rate = next_src_rate
                                         is_dsf = next_is_dsf
+                                        rg_db = next_rg_db
+                                        rg_linear = db_to_linear(next_rg_db) if next_rg_db is not None else None
                                         resampler = av.AudioResampler(format="flt", layout="stereo", rate=actual_rate)
                                         use_skip = False
                                         seek_target = 0.0
@@ -1022,6 +1103,15 @@ class AudioPlayer:
                     stream.close()
                 except Exception:
                     pass
+            if eq_graph is not None:
+                eq_graph.close()
+                eq_graph = None
+            if hog_acquired_dev is not None:
+                try:
+                    coreaudio.set_device_hog_mode(hog_acquired_dev, False)
+                except Exception:
+                    pass
+                hog_acquired_dev = None
             if resampler is not None:
                 resampler = None
             if container is not None:
@@ -1245,6 +1335,11 @@ class AudioPlayer:
         clear_device: bool = False,
         auto_switch_rate: bool | None = None,
         gapless_enabled: bool | None = None,
+        exclusive_mode: bool | None = None,
+        replaygain_mode: str | None = None,
+        eq_enabled: bool | None = None,
+        eq_gains: list[float] | None = None,
+        eq_preamp_db: float | None = None,
     ) -> dict[str, Any]:
         restart_info: tuple[str, float, bool] | None = None
         with self._lock:
@@ -1277,6 +1372,35 @@ class AudioPlayer:
                 val_gl = bool(gapless_enabled)
                 if val_gl != self._config.get("gapless_enabled", True):
                     self._config["gapless_enabled"] = val_gl
+                    changed = True
+            if exclusive_mode is not None:
+                val_ex = bool(exclusive_mode)
+                if val_ex != self._config.get("exclusive_mode", False):
+                    self._config["exclusive_mode"] = val_ex
+                    changed = True
+            if replaygain_mode is not None:
+                val_rg = str(replaygain_mode).strip().lower()
+                if val_rg not in VALID_REPLAYGAIN_MODES:
+                    raise ValueError(f"不支持的 ReplayGain 模式: {replaygain_mode}")
+                if val_rg != self._config.get("replaygain_mode", "off"):
+                    self._config["replaygain_mode"] = val_rg
+                    changed = True
+            if eq_enabled is not None:
+                val_eq = bool(eq_enabled)
+                if val_eq != self._config.get("eq_enabled", False):
+                    self._config["eq_enabled"] = val_eq
+                    changed = True
+            if eq_gains is not None:
+                if not isinstance(eq_gains, list) or len(eq_gains) != 10:
+                    raise ValueError("eq_gains 必须为长度 10 的数组")
+                norm_gains = [round(max(-12.0, min(12.0, float(x))), 2) for x in eq_gains]
+                if norm_gains != self._config.get("eq_gains"):
+                    self._config["eq_gains"] = norm_gains
+                    changed = True
+            if eq_preamp_db is not None:
+                val_pa = round(max(-12.0, min(12.0, float(eq_preamp_db))), 2)
+                if val_pa != self._config.get("eq_preamp_db", 0.0):
+                    self._config["eq_preamp_db"] = val_pa
                     changed = True
             if target_sample_rate is not None:
                 val_r = int(target_sample_rate)
@@ -1376,6 +1500,12 @@ class AudioPlayer:
             "resample_enabled": self._config["resample_enabled"],
             "auto_switch_rate": bool(self._config.get("auto_switch_rate", True)),
             "gapless_enabled": bool(self._config.get("gapless_enabled", True)),
+            "exclusive_mode": bool(self._config.get("exclusive_mode", False)),
+            "replaygain_mode": self._config.get("replaygain_mode", "off"),
+            "active_replaygain_db": round(self._active_replaygain_db, 2) if self._active_replaygain_db is not None else None,
+            "eq_enabled": bool(self._config.get("eq_enabled", False)),
+            "eq_gains": list(self._config.get("eq_gains") or [0.0] * 10),
+            "eq_preamp_db": float(self._config.get("eq_preamp_db") or 0.0),
             "target_sample_rate": self._config["target_sample_rate"],
             "buffer_ms": self._config["buffer_ms"],
             "source_sample_rate": self._source_rate,
