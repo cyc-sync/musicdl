@@ -82,6 +82,15 @@ def search_netease(query: str, limit: int = 6, client: httpx.Client | None = Non
             pic = str(al.get("picUrl") or "").strip()
             if pic.startswith("http://"):
                 pic = "https://" + pic[len("http://") :]
+            pub_ts = al.get("publishTime")
+            pub_year = ""
+            if isinstance(pub_ts, (int, float)) and pub_ts > 0:
+                try:
+                    import datetime as _dt
+
+                    pub_year = str(_dt.datetime.fromtimestamp(pub_ts / 1000.0, tz=_dt.timezone.utc).year)
+                except (OSError, OverflowError, ValueError):
+                    pub_year = ""
             out.append(
                 {
                     "id": s.get("id"),
@@ -91,6 +100,9 @@ def search_netease(query: str, limit: int = 6, client: httpx.Client | None = Non
                     "album": str(al.get("name") or "").strip(),
                     "duration": round((s.get("dt") or 0) / 1000.0, 1),
                     "cover_url": pic,
+                    "tracknumber": str(s.get("no") or "").strip(),
+                    "discnumber": str(s.get("cd") or "").strip(),
+                    "date": pub_year,
                 }
             )
         return out
@@ -138,6 +150,9 @@ def search_itunes(query: str, limit: int = 5, client: httpx.Client | None = None
                     "album": str(x.get("collectionName") or "").strip(),
                     "duration": round(dur_ms / 1000.0, 1) if dur_ms else 0.0,
                     "cover_url": art,
+                    "tracknumber": str(x.get("trackNumber") or "").strip(),
+                    "discnumber": str(x.get("discNumber") or "").strip(),
+                    "date": str(x.get("releaseDate") or "").strip()[:4],
                 }
             )
         return out

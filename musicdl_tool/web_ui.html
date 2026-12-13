@@ -2582,7 +2582,14 @@ function updatePlayerUI(){
       const srcStr=`${bits}${fmtRate(sp.source_sample_rate||0)} ${sp.source_format||''}`.trim();
       const modeStr=isBP?'直通 (Bit-Perfect)':(sp.resampled?'重采样':'直连');
       const devStr=sp.device_name?` · ${sp.device_name}`:'';
-      spEl.textContent=`信号路径：${srcStr} → ${modeStr} → ${fmtRate(outRate)}${devStr}`;
+      const extras=[];
+      if(sp.exclusive_mode) extras.push('独占直出');
+      if(typeof sp.replaygain_db==='number'&&sp.replaygain_db!==0){
+        extras.push(`RG ${sp.replaygain_db>=0?'+':''}${sp.replaygain_db.toFixed(1)} dB`);
+      }
+      if(sp.eq_enabled) extras.push('10段EQ');
+      const extraStr=extras.length?` · ${extras.join(' · ')}`:'';
+      spEl.textContent=`信号路径：${srcStr} → ${modeStr} → ${fmtRate(outRate)}${devStr}${extraStr}`;
     }else{
       spEl.textContent='信号路径：等待播放…';
     }

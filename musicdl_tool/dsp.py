@@ -164,6 +164,184 @@ def apply_gain_soft_clip(chunk: np.ndarray, linear_gain: float) -> np.ndarray:
     return np.ascontiguousarray(x, dtype=np.float32)
 
 
+def compute_replaygain_ebur128(path: Path | str) -> dict[str, float] | None:
+    """Compute approximate EBU R128 integrated loudness, ReplayGain dB, and peak.
+
+    Decodes the audio track to 48 kHz stereo float32 via PyAV, computes block
+    energies gated at -70 LUFS, and returns ``track_gain_db`` referenced to
+    -18 LUFS (ReplayGain 2.0) alongside ``track_peak`` and ``integrated_lufs``.
+    Returns ``None`` for empty or silent files.
+    """
+    import math
+
+    target_sr = 48000
+    block_samples = target_sr // 10 * 4  # 400 ms block
+    block_powers: list[float] = []
+    peak = 0.0
+    carry = np.empty(0, dtype=np.float32)
+    total_frames = 0
+
+    try:
+        container = av.open(str(path))
+    except Exception:
+        return None
+
+    try:
+        stream = next((s for s in container.streams if s.type == "audio"), None)
+        if stream is None:
+            return None
+        resampler = av.AudioResampler(format="flt", layout="stereo", rate=target_sr)
+        for frame in container.decode(stream):
+            for out in resampler.resample(frame):
+                arr = out.to_ndarray()
+                if arr.ndim == 2:
+                    if arr.shape[0] <= 2 and arr.shape[1] > 2:
+                        mono_sq = np.mean(arr.astype(np.float32) ** 2, axis=0)
+                        local_peak = float(np.max(np.abs(arr))) if arr.size else 0.0
+                    else:
+                        mono_sq = np.mean(arr.astype(np.float32) ** 2, axis=1)
+                        local_peak = float(np.max(np.abs(arr))) if arr.size else 0.0
+                else:
+                    flat = arr.astype(np.float32).reshape(-1)
+                    mono_sq = flat ** 2
+                    local_peak = float(np.max(np.abs(flat))) if flat.size else 0.0
+
+                if local_peak > peak:
+                    peak = local_peak
+                total_frames += int(mono_sq.size)
+                if carry.size:
+                    mono_sq = np.concatenate((carry, mono_sq))
+                if mono_sq.size >= block_samples:
+                    n_blocks = mono_sq.size // block_samples
+                    usable = mono_sq[: n_blocks * block_samples].reshape(n_blocks, block_samples)
+                    means = np.mean(usable, axis=1)
+                    for m in means:
+                        ms = float(m)
+                        if ms > 0.0:
+                            lufs = -0.691 + 10.0 * math.log10(ms)
+                            if lufs > -70.0:
+                                block_powers.append(ms)
+                    carry = mono_sq[n_blocks * block_samples :]
+                else:
+                    carry = mono_sq
+        # Flush resampler
+        for out in resampler.resample(None):
+            arr = out.to_ndarray()
+            if arr.size:
+                local_peak = float(np.max(np.abs(arr)))
+                if local_peak > peak:
+                    peak = local_peak
+                flat_sq = np.mean(arr.astype(np.float32) ** 2, axis=0 if arr.ndim == 2 and arr.shape[0] <= 2 else -1)
+                total_frames += int(flat_sq.size)
+                carry = np.concatenate((carry, flat_sq)) if carry.size else flat_sq
+
+        if not block_powers and carry.size > 0:
+            ms = float(np.mean(carry))
+            if ms > 0.0:
+                lufs = -0.691 + 10.0 * math.log10(ms)
+                if lufs > -70.0:
+                    block_powers.append(ms)
+    finally:
+        container.close()
+
+    if total_frames == 0 or not block_powers:
+        return None
+
+    # Relative gate (-10 LU below ungated mean)
+    ungated_mean = sum(block_powers) / len(block_powers)
+    ungated_lufs = -0.691 + 10.0 * math.log10(ungated_mean)
+    rel_gate = ungated_lufs - 10.0
+    gated = [p for p in block_powers if (-0.691 + 10.0 * math.log10(p)) >= rel_gate]
+    if not gated:
+        return None
+
+    mean_sq = sum(gated) / len(gated)
+    integrated_lufs = -0.691 + 10.0 * math.log10(mean_sq)
+    track_gain_db = max(-24.0, min(24.0, -18.0 - integrated_lufs))
+    return {
+        "track_gain_db": round(track_gain_db, 2),
+        "track_peak": round(float(peak), 6),
+        "integrated_lufs": round(integrated_lufs, 2),
+    }
+
+
+def write_replaygain_tags(
+    path: Path | str,
+    track_gain_db: float,
+    track_peak: float,
+    album_gain_db: float | None = None,
+    album_peak: float | None = None,
+) -> bool:
+    """Write ReplayGain tags to FLAC/Vorbis, MP3/ID3, or MP4/M4A files."""
+    try:
+        audio = MutagenFile(str(path))
+    except Exception:
+        return False
+    if audio is None:
+        return False
+
+    gain_str = f"{float(track_gain_db):+.2f} dB"
+    peak_str = f"{float(track_peak):.6f}"
+    a_gain_str = f"{float(album_gain_db):+.2f} dB" if album_gain_db is not None else None
+    a_peak_str = f"{float(album_peak):.6f}" if album_peak is not None else None
+
+    try:
+        from mutagen.id3 import ID3, TXXX
+        from mutagen.mp4 import MP4, MP4FreeForm
+
+        if isinstance(audio, MP4):
+            if audio.tags is None:
+                audio.add_tags()
+            audio.tags["----:com.apple.iTunes:replaygain_track_gain"] = [
+                MP4FreeForm(gain_str.encode("utf-8"))
+            ]
+            audio.tags["----:com.apple.iTunes:replaygain_track_peak"] = [
+                MP4FreeForm(peak_str.encode("utf-8"))
+            ]
+            if a_gain_str is not None:
+                audio.tags["----:com.apple.iTunes:replaygain_album_gain"] = [
+                    MP4FreeForm(a_gain_str.encode("utf-8"))
+                ]
+            if a_peak_str is not None:
+                audio.tags["----:com.apple.iTunes:replaygain_album_peak"] = [
+                    MP4FreeForm(a_peak_str.encode("utf-8"))
+                ]
+            audio.save()
+            return True
+
+        tags = getattr(audio, "tags", None)
+        if isinstance(tags, ID3) or hasattr(audio, "ID3"):
+            if tags is None:
+                audio.add_tags()
+                tags = audio.tags
+            tags.delall("TXXX:replaygain_track_gain")
+            tags.delall("TXXX:replaygain_track_peak")
+            tags.add(TXXX(encoding=3, desc="replaygain_track_gain", text=[gain_str]))
+            tags.add(TXXX(encoding=3, desc="replaygain_track_peak", text=[peak_str]))
+            if a_gain_str is not None:
+                tags.delall("TXXX:replaygain_album_gain")
+                tags.add(TXXX(encoding=3, desc="replaygain_album_gain", text=[a_gain_str]))
+            if a_peak_str is not None:
+                tags.delall("TXXX:replaygain_album_peak")
+                tags.add(TXXX(encoding=3, desc="replaygain_album_peak", text=[a_peak_str]))
+            audio.save()
+            return True
+
+        # FLAC / Ogg / Vorbis comment style
+        if tags is None and hasattr(audio, "add_tags"):
+            audio.add_tags()
+        audio["REPLAYGAIN_TRACK_GAIN"] = gain_str
+        audio["REPLAYGAIN_TRACK_PEAK"] = peak_str
+        if a_gain_str is not None:
+            audio["REPLAYGAIN_ALBUM_GAIN"] = a_gain_str
+        if a_peak_str is not None:
+            audio["REPLAYGAIN_ALBUM_PEAK"] = a_peak_str
+        audio.save()
+        return True
+    except Exception:
+        return False
+
+
 class EqualizerGraph:
     """10-band parametric EQ backed by FFmpeg's native ``equalizer`` filter."""
 

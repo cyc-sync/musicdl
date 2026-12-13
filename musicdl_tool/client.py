@@ -412,9 +412,21 @@ class MusicDLClient:
         if song.get("extra"):
             params["extra"] = json.dumps(song["extra"], separators=(",", ":"), ensure_ascii=False)
 
+        fallback_ext_hint = song.get("ext") or _ext_from_url(str((song.get("inspect") or {}).get("url") or "")) or ".mp3"
+        if filename:
+            hint_target = dest / f"{_sanitize_filename(Path(filename).stem)}{fallback_ext_hint}"
+        else:
+            base_hint = f"{song.get('artist', '')} - {song.get('name', '')}".strip(" -")
+            hint_target = dest / f"{_sanitize_filename(base_hint)}{fallback_ext_hint}"
+        hint_part = hint_target.with_suffix(hint_target.suffix + ".part")
+        existing_size = hint_part.stat().st_size if hint_part.exists() else 0
+        req_headers: dict[str, str] = {}
+        if existing_size > 0:
+            req_headers["Range"] = f"bytes={existing_size}-"
+
         timeout = httpx.Timeout(connect=15.0, read=30.0, write=30.0, pool=15.0)
         with httpx.Client(timeout=timeout, follow_redirects=True) as client:
-            with client.stream("GET", f"{self.base_url}/download", params=params) as r:
+            with client.stream("GET", f"{self.base_url}/download", params=params, headers=req_headers) as r:
                 r.raise_for_status()
                 cl = r.headers.get("content-length")
                 expected_total: int | None = None
@@ -437,10 +449,23 @@ class MusicDLClient:
                     target = dest / f"{_sanitize_filename(base)}{ext}"
 
                 part = target.with_suffix(target.suffix + ".part")
-                total = 0
+                resumed = (
+                    r.status_code == 206
+                    and existing_size > 0
+                    and part == hint_part
+                    and part.exists()
+                )
+                if resumed:
+                    total = existing_size
+                    if expected_total is not None:
+                        expected_total = existing_size + expected_total
+                    mode = "ab"
+                else:
+                    total = 0
+                    mode = "wb"
                 if progress_cb is not None:
-                    progress_cb(0, expected_total)
-                with open(part, "wb") as fp:
+                    progress_cb(total, expected_total)
+                with open(part, mode) as fp:
                     for chunk in r.iter_bytes(chunk_size=65536):
                         if chunk:
                             fp.write(chunk)

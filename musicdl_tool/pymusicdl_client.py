@@ -324,6 +324,9 @@ class PyMusicDLClient:
         part = target.with_suffix(target.suffix + ".part")
         headers = dict(song.get("headers") or {})
         headers.setdefault("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36")
+        existing_size = part.stat().st_size if part.exists() else 0
+        if existing_size > 0:
+            headers["Range"] = f"bytes={existing_size}-"
         cookies = song.get("cookies") or None
 
         timeout = httpx.Timeout(connect=15.0, read=30.0, write=30.0, pool=15.0)
@@ -340,6 +343,15 @@ class PyMusicDLClient:
                             expected_total = val
                     except ValueError:
                         expected_total = None
+                resumed = r.status_code == 206 and existing_size > 0
+                if resumed:
+                    total = existing_size
+                    if expected_total is not None:
+                        expected_total = existing_size + expected_total
+                    mode = "ab"
+                else:
+                    total = 0
+                    mode = "wb"
                 if expected_total is None:
                     fs_bytes = song.get("file_size_bytes")
                     if fs_bytes:
@@ -350,8 +362,8 @@ class PyMusicDLClient:
                         except (TypeError, ValueError):
                             expected_total = None
                 if progress_cb is not None:
-                    progress_cb(0, expected_total)
-                with open(part, "wb") as fp:
+                    progress_cb(total, expected_total)
+                with open(part, mode) as fp:
                     for chunk in r.iter_bytes(chunk_size=131072):
                         if chunk:
                             fp.write(chunk)

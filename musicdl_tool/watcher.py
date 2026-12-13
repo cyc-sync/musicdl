@@ -10,7 +10,6 @@ from datetime import datetime
 from pathlib import Path
 
 from .fake_lossless import DEFAULT_MUSIC_DIR
-from .web import DEFAULT_HOST, DEFAULT_PORT
 
 
 def _log(msg: str) -> None:
@@ -46,12 +45,19 @@ def _stop_child(proc: subprocess.Popen[bytes] | None) -> None:
 
 
 def watch_foobar(
-    host: str = DEFAULT_HOST,
-    port: int = DEFAULT_PORT,
+    host: str | None = None,
+    port: int | None = None,
     music_dir: str | Path = DEFAULT_MUSIC_DIR,
     interval: float = 2.0,
     open_browser: bool = False,
 ) -> int:
+    if host is None or port is None:
+        from .web import DEFAULT_HOST, DEFAULT_PORT
+
+        if host is None:
+            host = DEFAULT_HOST
+        if port is None:
+            port = DEFAULT_PORT
     stop = False
 
     def _handle_signal(signum: int, _frame: object) -> None:

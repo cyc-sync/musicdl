@@ -536,6 +536,10 @@ class LibraryIndex:
         issue_only: bool = False,
         ext: str = "",
         issue: str = "",
+        genre: str = "",
+        year: str = "",
+        min_sample_rate: int = 0,
+        verdict: str = "",
         limit: int = 100,
         offset: int = 0,
     ) -> dict[str, Any]:
@@ -566,6 +570,12 @@ class LibraryIndex:
         # Filter
         filtered = []
         q_lower = q.lower() if q else ""
+        genre_lower = genre.strip().lower()
+        year_prefix = year.strip()[:4]
+        verdict_norm = verdict.strip().lower()
+        true_set = set(TRUE_LOSSLESS_VERDICTS)
+        fake_set = set(FAKE_LOSSLESS_VERDICTS)
+        lossless_exts = {".flac", ".wav", ".alac", ".ape"}
         for row in all_rows:
             issues_raw = row["issues_json"]
             try:
@@ -579,6 +589,25 @@ class LibraryIndex:
                 continue
             if ext and row["ext"] != ext:
                 continue
+            if genre_lower and genre_lower not in (row["genre"] or "").lower():
+                continue
+            if year_prefix and not (row["date"] or "").strip().startswith(year_prefix):
+                continue
+            if min_sample_rate and int(row["sample_rate"] or 0) < min_sample_rate:
+                continue
+            if verdict_norm:
+                rv = (row["lossless_verdict"] or "").strip().lower()
+                if verdict_norm == "true":
+                    if rv not in true_set:
+                        continue
+                elif verdict_norm == "fake":
+                    if rv not in fake_set:
+                        continue
+                elif verdict_norm == "unchecked":
+                    if rv or (row["ext"] or "").lower() not in lossless_exts:
+                        continue
+                elif rv != verdict_norm:
+                    continue
             if q_lower:
                 searchable = " ".join([
                     row["file"],
@@ -609,6 +638,52 @@ class LibraryIndex:
             "issue_counts": issue_counts,
             "scanned_at": scanned_at,
             "tracks": tracks,
+        }
+
+    def list_facets(self) -> dict[str, list[dict[str, Any]]]:
+        """Return aggregated counts by genre, year, sample_rate, and ext."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT genre, date, sample_rate, ext FROM tracks"
+            ).fetchall()
+
+        genres: dict[str, int] = {}
+        years: dict[str, int] = {}
+        sample_rates: dict[int, int] = {}
+        exts: dict[str, int] = {}
+
+        for r in rows:
+            g = (r["genre"] or "").strip()
+            if g:
+                genres[g] = genres.get(g, 0) + 1
+            d = (r["date"] or "").strip()
+            if len(d) >= 4 and d[:4].isdigit():
+                y = d[:4]
+                years[y] = years.get(y, 0) + 1
+            sr = int(r["sample_rate"] or 0)
+            if sr > 0:
+                sample_rates[sr] = sample_rates.get(sr, 0) + 1
+            e = (r["ext"] or "").strip().lower()
+            if e:
+                exts[e] = exts.get(e, 0) + 1
+
+        return {
+            "genres": [
+                {"value": k, "count": v}
+                for k, v in sorted(genres.items(), key=lambda kv: (-kv[1], kv[0].lower()))
+            ],
+            "years": [
+                {"value": k, "count": v}
+                for k, v in sorted(years.items(), key=lambda kv: kv[0], reverse=True)
+            ],
+            "sample_rates": [
+                {"value": k, "count": v}
+                for k, v in sorted(sample_rates.items(), key=lambda kv: kv[0], reverse=True)
+            ],
+            "exts": [
+                {"value": k, "count": v}
+                for k, v in sorted(exts.items(), key=lambda kv: (-kv[1], kv[0]))
+            ],
         }
 
     # ------------------------------------------------------------------ tracks map

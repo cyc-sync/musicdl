@@ -24,7 +24,7 @@ from urllib.parse import parse_qs, urlparse
 from .analytics import AnalyticsStore
 from .client import MusicDLClient, PROJECT_ROOT, _sanitize_filename
 from .download_queue import DownloadQueueManager
-from .dsp import EQ_BANDS, EQ_PRESETS
+from .dsp import EQ_BANDS, EQ_PRESETS, compute_replaygain_ebur128, write_replaygain_tags
 from .fake_lossless import DEFAULT_MUSIC_DIR
 from .library_db import LibraryIndex
 from .lossless_check import check_lossless
@@ -40,6 +40,7 @@ from .player import (
 from .playlist_import import fetch_online_playlist, match_playlist_against_library
 from .playlists import PlaylistStore
 from .postprocess import postprocess_track
+from .watcher import _is_foobar_running
 from .pymusicdl_client import PyMusicDLClient
 from .tags import detect_issues, read_tags, scan_library, write_tags
 
@@ -199,19 +200,6 @@ def _resolve_in_music_dir(rel_or_abs_path: str, music_dir: Path) -> Path:
     if not resolved.exists() or not resolved.is_file():
         raise FileNotFoundError(f"文件不存在: {rel_or_abs_path}")
     return resolved
-
-
-def _is_foobar_running() -> bool:
-    try:
-        res = subprocess.run(
-            ["pgrep", "-x", "foobar2000"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        return res.returncode == 0
-    except OSError:
-        return False
 
 
 def _is_foobar_installed() -> bool:
@@ -801,6 +789,13 @@ def _make_handler(state: _WebAppState) -> type[BaseHTTPRequestHandler]:
                     issue_only = issue_only_raw in ("1", "true", "yes")
                     ext_filter = (qs.get("ext", [""])[0] or "").strip().lower()
                     issue_filter = (qs.get("issue", [""])[0] or "").strip()
+                    genre_filter = (qs.get("genre", [""])[0] or "").strip()
+                    year_filter = (qs.get("year", [""])[0] or "").strip()
+                    verdict_filter = (qs.get("verdict", [""])[0] or "").strip()
+                    try:
+                        min_sr = max(int(qs.get("min_sr", ["0"])[0]), 0)
+                    except ValueError:
+                        min_sr = 0
                     rescan_raw = (qs.get("rescan", ["0"])[0] or "0").lower()
                     force_rescan = rescan_raw in ("1", "true", "yes")
 
@@ -821,10 +816,20 @@ def _make_handler(state: _WebAppState) -> type[BaseHTTPRequestHandler]:
                         issue_only=issue_only,
                         ext=ext_filter,
                         issue=issue_filter,
+                        genre=genre_filter,
+                        year=year_filter,
+                        min_sample_rate=min_sr,
+                        verdict=verdict_filter,
                         limit=limit,
                         offset=offset,
                     )
                     self._send_json(payload)
+                    return
+
+                if path == "/api/library/facets":
+                    if not state.library.get_status()["has_data"] and state.music_dir.exists():
+                        state.library.sync(force_full=False)
+                    self._send_json(state.library.list_facets())
                     return
 
                 if path == "/api/library/albums":
@@ -1534,6 +1539,20 @@ def _make_handler(state: _WebAppState) -> type[BaseHTTPRequestHandler]:
                         return
                     stats = state.library.sync(force_full=force)
                     self._send_json({"ok": True, **stats})
+                    return
+
+                if path == "/api/library/replaygain":
+                    file_key = str(body.get("file") or "")
+                    resolved = _resolve_in_music_dir(file_key, state.music_dir)
+                    rg = compute_replaygain_ebur128(resolved)
+                    if rg is None:
+                        self._send_json({"error": "无法计算响度（文件为空或静音）"}, status=HTTPStatus.BAD_REQUEST)
+                        return
+                    ok = write_replaygain_tags(resolved, rg["track_gain_db"], rg["track_peak"])
+                    if not ok:
+                        self._send_json({"error": "该格式暂不支持写入 ReplayGain 标签"}, status=HTTPStatus.BAD_REQUEST)
+                        return
+                    self._send_json({"ok": True, "file": file_key, "replaygain": rg})
                     return
 
                 if path == "/api/tags/update":

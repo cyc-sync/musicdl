@@ -541,6 +541,7 @@ class AudioPlayer:
             "device_name": device_name,
             "bit_perfect": bool(bit_perfect),
             "exclusive_mode": bool(exclusive_mode),
+            "volume_bypassed": bool(exclusive_mode),
             "eq_enabled": bool(eq_enabled),
             "replaygain_db": round(float(replaygain_db), 2) if replaygain_db is not None else None,
         }
@@ -842,7 +843,11 @@ class AudioPlayer:
                         outdata.fill(0)
                         raise sd.CallbackStop()
                     is_paused = self._status == "paused"
-                    vol = 0.0 if self._config["muted"] else float(self._config["volume"])
+                    vol = (
+                        0.0
+                        if self._config["muted"]
+                        else (1.0 if hog_acquired_dev is not None else float(self._config["volume"]))
+                    )
 
                 if is_paused:
                     outdata.fill(0)

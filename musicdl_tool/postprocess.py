@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Any
 
 import httpx
 
+from .dsp import compute_replaygain_ebur128, read_replaygain_db, write_replaygain_tags
 from .enrich import download_cover, search_itunes, search_netease
 from .lossless_check import check_lossless
 from .lyrics import get_lyrics
@@ -29,6 +30,7 @@ def postprocess_track(
 ) -> dict[str, Any]:
     path = Path(path)
     lossless: dict | None = None
+    replaygain: dict[str, float] | None = None
     tags_updated: list[str] = []
     cover_embedded: bool = False
     lyrics_saved: bool = False
@@ -42,6 +44,17 @@ def postprocess_track(
             lossless = {"verdict": verdict, "cutoff_hz": cutoff_hz}
         except Exception:
             pass
+
+    # Step A2: 自动计算并写入 ReplayGain (EBU R128)
+    try:
+        if read_replaygain_db(path) is None:
+            rg = compute_replaygain_ebur128(path)
+            if rg is not None and write_replaygain_tags(
+                path, rg["track_gain_db"], rg["track_peak"]
+            ):
+                replaygain = rg
+    except Exception:
+        pass
 
     # Step B: 补齐缺失标签与封面
     try:
@@ -74,7 +87,7 @@ def postprocess_track(
                         cand = candidates[0]
 
                     updates: dict[str, str] = {}
-                    for field in ("album", "date", "tracknumber", "artist"):
+                    for field in ("album", "date", "tracknumber", "discnumber", "artist"):
                         if not tags.get(field) and cand.get(field):
                             updates[field] = cand[field]
 
@@ -133,6 +146,9 @@ def postprocess_track(
         else:
             parts.append(verdict)
 
+    if replaygain is not None:
+        parts.append("已写RG")
+
     if tags_updated or cover_embedded:
         fields = tags_updated + (["cover"] if cover_embedded else [])
         parts.append("已补标签(" + ",".join(fields) + ")")
@@ -147,6 +163,7 @@ def postprocess_track(
 
     return {
         "lossless": lossless,
+        "replaygain": replaygain,
         "tags_updated": tags_updated,
         "cover_embedded": cover_embedded,
         "lyrics_saved": lyrics_saved,
