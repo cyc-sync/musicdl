@@ -12,7 +12,7 @@ from typing import Any, Callable
 
 DEFAULT_DB_PATH = Path(__file__).resolve().parent.parent / "data" / "download_queue.db"
 TERMINAL_STAGES = frozenset({"done", "error", "cancelled"})
-ACTIVE_STAGES = frozenset({"queued", "connecting", "downloading"})
+ACTIVE_STAGES = frozenset({"queued", "connecting", "downloading", "postprocessing"})
 
 _CREATE_TABLE_SQL = """
 CREATE TABLE IF NOT EXISTS download_jobs (
@@ -36,6 +36,7 @@ CREATE TABLE IF NOT EXISTS download_jobs (
     path            TEXT,
     played          INTEGER DEFAULT 0,
     error           TEXT,
+    postprocess_summary TEXT DEFAULT '',
     created_at      REAL NOT NULL,
     updated_at      REAL NOT NULL
 )
@@ -81,6 +82,13 @@ class DownloadQueueManager:
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL;")
         self._conn.execute(_CREATE_TABLE_SQL)
+        # Safe schema migration for pre-P1 databases
+        try:
+            cols = {r[1] for r in self._conn.execute("PRAGMA table_info(download_jobs)").fetchall()}
+            if "postprocess_summary" not in cols:
+                self._conn.execute("ALTER TABLE download_jobs ADD COLUMN postprocess_summary TEXT DEFAULT ''")
+        except Exception:
+            pass
         self._conn.commit()
 
         self._executor = concurrent.futures.ThreadPoolExecutor(
@@ -100,7 +108,7 @@ class DownloadQueueManager:
             # Mark interrupted downloads as errors.
             self._conn.execute(
                 "UPDATE download_jobs SET stage='error', error=?, updated_at=? "
-                "WHERE stage IN ('connecting', 'downloading')",
+                "WHERE stage IN ('connecting', 'downloading', 'postprocessing')",
                 ("服务重启中断，可点击重试", now),
             )
             self._conn.commit()
@@ -257,16 +265,24 @@ class DownloadQueueManager:
             rows = self._conn.execute(
                 "SELECT stage, COUNT(*) as cnt FROM download_jobs GROUP BY stage"
             ).fetchall()
-        stage_counts: dict[str, int] = {s: 0 for s in ("queued", "connecting", "downloading", "done", "error", "cancelled")}
+        stage_counts: dict[str, int] = {
+            s: 0 for s in ("queued", "connecting", "downloading", "postprocessing", "done", "error", "cancelled")
+        }
         for row in rows:
             stage_counts[row[0]] = row[1]
         total = sum(stage_counts.values())
-        active = stage_counts["queued"] + stage_counts["connecting"] + stage_counts["downloading"]
+        active = (
+            stage_counts["queued"]
+            + stage_counts["connecting"]
+            + stage_counts["downloading"]
+            + stage_counts["postprocessing"]
+        )
         return {
             "total": total,
             "active": active,
             "queued": stage_counts["queued"],
             "downloading": stage_counts["downloading"],
+            "postprocessing": stage_counts["postprocessing"],
             "done": stage_counts["done"],
             "error": stage_counts["error"],
             "cancelled": stage_counts["cancelled"],
@@ -459,9 +475,15 @@ class DownloadQueueManager:
             if cancel_event.is_set():
                 raise _DownloadCancelledError()
 
-            # Determine output metadata
+            # Run post-processing / completion hook
+            self._update_job(job_id, force_db=True, stage="postprocessing", percent=100.0)
+            postprocess_summary = ""
             if self._on_complete is not None:
-                rel_file, played = self._on_complete(saved_path, play_after)
+                res = self._on_complete(saved_path, play_after)
+                if len(res) >= 3:
+                    rel_file, played, postprocess_summary = res[0], bool(res[1]), str(res[2] or "")
+                else:
+                    rel_file, played = res[0], bool(res[1])
             else:
                 try:
                     rel_file = str(saved_path.relative_to(self.music_dir))
@@ -477,6 +499,7 @@ class DownloadQueueManager:
                 path=str(saved_path),
                 played=played,
                 percent=100.0,
+                postprocess_summary=postprocess_summary,
             )
 
         except _DownloadCancelledError:

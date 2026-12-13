@@ -21,6 +21,8 @@ from urllib.parse import parse_qs, urlparse
 from .client import MusicDLClient, PROJECT_ROOT, _sanitize_filename
 from .download_queue import DownloadQueueManager
 from .fake_lossless import DEFAULT_MUSIC_DIR
+from .library_db import LibraryIndex
+from .lyrics import get_lyrics as fetch_track_lyrics
 from .macos_media import MacOSMediaController
 from .player import (
     AudioPlayer,
@@ -30,6 +32,7 @@ from .player import (
     transcode_wav_stream,
 )
 from .playlists import PlaylistStore
+from .postprocess import postprocess_track
 from .pymusicdl_client import PyMusicDLClient
 from .tags import detect_issues, read_tags, scan_library, write_tags
 
@@ -227,10 +230,16 @@ class _WebAppState:
         music_dir: Path,
         manifest_path: Path = DEFAULT_MANIFEST_PATH,
         download_db_path: Path | None = None,
+        library_db_path: Path | None = None,
         enable_media_controller: bool = True,
     ) -> None:
         self.music_dir = music_dir
         self.manifest_path = manifest_path
+        self.library = LibraryIndex(
+            music_dir=music_dir,
+            db_path=library_db_path,
+            manifest_path=manifest_path,
+        )
         self.player = AudioPlayer(music_dir=music_dir)
         self.playlists = PlaylistStore(music_dir=music_dir)
         self.downloads = DownloadQueueManager(
@@ -255,7 +264,16 @@ class _WebAppState:
                 except Exception:
                     pass
 
-    def _on_download_complete(self, saved_path: Path, play_after: bool) -> tuple[str, bool]:
+    def _on_download_complete(self, saved_path: Path, play_after: bool) -> tuple[str, bool, str]:
+        summary = ""
+        try:
+            pp = postprocess_track(saved_path, library=self.library)
+            summary = str(pp.get("summary") or "")
+        except Exception:
+            try:
+                self.library.upsert_track(saved_path)
+            except Exception:
+                pass
         try:
             _upsert_manifest_track(self, saved_path)
         except Exception:
@@ -272,7 +290,7 @@ class _WebAppState:
             except Exception:
                 pass
             played = True
-        return rel, played
+        return rel, played, summary
 
     def shutdown(self) -> None:
         if self.media_controller is not None:
@@ -284,20 +302,15 @@ class _WebAppState:
             self.downloads.shutdown()
         except Exception:
             pass
+        try:
+            self.library.close()
+        except Exception:
+            pass
         self.player.shutdown()
 
 
 def _enrich_tracks(files: list[str], state: _WebAppState) -> list[dict[str, Any]]:
-    manifest = _load_manifest(state.manifest_path)
-    by_file: dict[str, dict[str, Any]] = {}
-    if manifest and isinstance(manifest.get("tracks"), list):
-        for t in manifest["tracks"]:
-            f = str(t.get("file") or "")
-            if f:
-                by_file[f] = t
-                name_only = f.rsplit("/", 1)[-1]
-                if name_only not in by_file:
-                    by_file[name_only] = t
+    by_file = state.library.get_tracks_map(files)
     result: list[dict[str, Any]] = []
     for rel in files:
         meta = by_file.get(rel) or by_file.get(rel.rsplit("/", 1)[-1])
@@ -502,6 +515,7 @@ def _make_handler(state: _WebAppState) -> type[BaseHTTPRequestHandler]:
                         go_healthy = MusicDLClient(timeout=1.5).health()
                     except Exception:
                         go_healthy = False
+                    lib_status = state.library.get_status()
                     self._send_json(
                         {
                             "music_dir": str(state.music_dir),
@@ -509,16 +523,16 @@ def _make_handler(state: _WebAppState) -> type[BaseHTTPRequestHandler]:
                             "foobar_installed": _is_foobar_installed(),
                             "foobar_running": _is_foobar_running(),
                             "go_server_healthy": go_healthy,
-                            "manifest_exists": manifest is not None,
-                            "total_tracks": int(manifest.get("total_tracks", 0)) if manifest else 0,
-                            "flagged_tracks": int(manifest.get("flagged_tracks", 0)) if manifest else 0,
-                            "scanned_at": manifest.get("scanned_at") if manifest else None,
+                            "manifest_exists": lib_status["has_data"],
+                            "total_tracks": lib_status["total_tracks"],
+                            "flagged_tracks": lib_status["flagged_tracks"],
+                            "scanned_at": lib_status["scanned_at"],
                         }
                     )
                     return
 
                 if path == "/api/library":
-                    q = (qs.get("q", [""])[0] or "").strip().lower()
+                    q = (qs.get("q", [""])[0] or "").strip()
                     issue_only_raw = (qs.get("issue_only", ["0"])[0] or "0").lower()
                     issue_only = issue_only_raw in ("1", "true", "yes")
                     ext_filter = (qs.get("ext", [""])[0] or "").strip().lower()
@@ -535,41 +549,44 @@ def _make_handler(state: _WebAppState) -> type[BaseHTTPRequestHandler]:
                     except ValueError:
                         offset = 0
 
-                    manifest = _ensure_manifest(
-                        state.music_dir,
-                        state.manifest_path,
-                        force_rescan=force_rescan,
+                    if force_rescan or not state.library.get_status()["has_data"]:
+                        if state.music_dir.exists():
+                            state.library.sync(force_full=force_rescan)
+                    payload = state.library.query_tracks(
+                        q=q,
+                        issue_only=issue_only,
+                        ext=ext_filter,
+                        issue=issue_filter,
+                        limit=limit,
+                        offset=offset,
                     )
-                    tracks = manifest.get("tracks") or []
-                    filtered = []
-                    for t in tracks:
-                        if issue_only and not (t.get("issues") or []):
-                            continue
-                        if issue_filter and issue_filter not in (t.get("issues") or []):
-                            continue
-                        if ext_filter and str(t.get("ext") or "").lower() != ext_filter:
-                            continue
-                        if q:
-                            hay = " ".join(
-                                str(t.get(k) or "")
-                                for k in ("file", "title", "artist", "album", "albumartist")
-                            ).lower()
-                            if q not in hay:
-                                continue
-                        filtered.append(t)
+                    self._send_json(payload)
+                    return
 
-                    sliced = filtered[offset : offset + limit]
-                    self._send_json(
-                        {
-                            "total_tracks": int(manifest.get("total_tracks", len(tracks))),
-                            "flagged_tracks": int(manifest.get("flagged_tracks", 0)),
-                            "filtered_total": len(filtered),
-                            "ext_counts": manifest.get("ext_counts") or {},
-                            "issue_counts": manifest.get("issue_counts") or {},
-                            "scanned_at": manifest.get("scanned_at"),
-                            "tracks": sliced,
-                        }
-                    )
+                if path == "/api/library/albums":
+                    q = (qs.get("q", [""])[0] or "").strip()
+                    sort_by = (qs.get("sort", ["name"])[0] or "name").strip()
+                    albums = state.library.list_albums(q=q, sort=sort_by)
+                    self._send_json({"albums": albums, "total": len(albums)})
+                    return
+
+                if path == "/api/library/album":
+                    album_name = (qs.get("name", [""])[0] or "").strip()
+                    artist_name = (qs.get("artist", [""])[0] or "").strip() or None
+                    tracks = state.library.get_album_tracks(album_name, artist=artist_name)
+                    self._send_json({"album": album_name, "artist": artist_name, "tracks": tracks})
+                    return
+
+                if path == "/api/library/artists":
+                    q = (qs.get("q", [""])[0] or "").strip()
+                    artists = state.library.list_artists(q=q)
+                    self._send_json({"artists": artists, "total": len(artists)})
+                    return
+
+                if path == "/api/library/artist":
+                    artist_name = (qs.get("name", [""])[0] or "").strip()
+                    detail = state.library.get_artist_detail(artist_name)
+                    self._send_json(detail)
                     return
 
                 if path == "/api/download/status":
@@ -639,13 +656,16 @@ def _make_handler(state: _WebAppState) -> type[BaseHTTPRequestHandler]:
 
                 if path == "/api/lyrics":
                     file_key = (qs.get("file", [""])[0] or "").strip()
+                    fetch_raw = (qs.get("fetch", ["1"])[0] or "1").lower()
+                    force_raw = (qs.get("force", ["0"])[0] or "0").lower()
                     resolved = _resolve_in_music_dir(file_key, state.music_dir)
-                    res = extract_lyrics(resolved)
-                    if res is None:
-                        self._send_json({"lyrics": None, "source": None})
-                        return
-                    text, src = res
-                    self._send_json({"lyrics": text, "source": src})
+                    res = fetch_track_lyrics(
+                        resolved,
+                        fetch_online=fetch_raw in ("1", "true", "yes"),
+                        force=force_raw in ("1", "true", "yes"),
+                        save_lrc=True,
+                    )
+                    self._send_json(res)
                     return
 
                 if path == "/api/favorites":
@@ -1045,6 +1065,15 @@ def _make_handler(state: _WebAppState) -> type[BaseHTTPRequestHandler]:
                     self._send_json({"ok": True})
                     return
 
+                if path == "/api/library/sync":
+                    force = bool(body.get("force", False))
+                    if not state.music_dir.exists():
+                        self._send_json({"error": f"音乐目录不存在: {state.music_dir}"}, status=HTTPStatus.BAD_REQUEST)
+                        return
+                    stats = state.library.sync(force_full=force)
+                    self._send_json({"ok": True, **stats})
+                    return
+
                 if path == "/api/tags/update":
                     file_key = str(body.get("file") or "")
                     resolved = _resolve_in_music_dir(file_key, state.music_dir)
@@ -1062,7 +1091,11 @@ def _make_handler(state: _WebAppState) -> type[BaseHTTPRequestHandler]:
                         return
 
                     write_tags(resolved, filtered)
-                    updated_item = _upsert_manifest_track(state, resolved, file_key)
+                    updated_item = state.library.upsert_track(resolved)
+                    try:
+                        _upsert_manifest_track(state, resolved, file_key)
+                    except Exception:
+                        pass
 
                     self._send_json({"ok": True, "track": updated_item})
                     return
