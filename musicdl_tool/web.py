@@ -5,7 +5,10 @@ from __future__ import annotations
 import json
 import mimetypes
 import os
+import queue
 import re
+import secrets
+import socket
 import subprocess
 import threading
 import time
@@ -18,6 +21,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
+from .analytics import AnalyticsStore
 from .client import MusicDLClient, PROJECT_ROOT, _sanitize_filename
 from .download_queue import DownloadQueueManager
 from .dsp import EQ_BANDS, EQ_PRESETS
@@ -72,6 +76,97 @@ _MAX_CACHE_SIZE = 200
 _SEARCH_CACHE: OrderedDict[str, dict[str, Any]] = OrderedDict()
 _SEARCH_CACHE_LOCK = threading.Lock()
 _MANIFEST_LOCK = threading.Lock()
+
+
+def _detect_lan_ip() -> str:
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("8.8.8.8", 80))
+            return str(s.getsockname()[0])
+    except Exception:
+        return "127.0.0.1"
+
+
+_REMOTE_HTML = """<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<title>MusicDL Remote</title>
+<style>
+  *{box-sizing:border-box}body{margin:0;background:#0e1015;color:#f3f4f6;font-family:-apple-system,BlinkMacSystemFont,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;padding:20px}
+  .card{width:100%;max-width:360px;background:#171a24;border:1px solid rgba(255,255,255,.1);border-radius:18px;padding:22px;text-align:center}
+  h1{font-size:1rem;margin:0 0 14px;color:#a5b4fc}
+  .title{font-size:1.1rem;font-weight:700;margin:10px 0 4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .sub{font-size:.84rem;color:#9ca3af;margin-bottom:18px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .controls{display:flex;align-items:center;justify-content:center;gap:14px;margin-bottom:16px}
+  button{background:#262b3b;color:#fff;border:1px solid rgba(255,255,255,.12);border-radius:999px;padding:12px 18px;font-size:1rem;cursor:pointer}
+  button.primary{background:#6366f1;border-color:#6366f1;padding:14px 24px}
+  input[type=range]{width:100%}
+  input[type=text]{width:100%;padding:10px 12px;border-radius:10px;border:1px solid rgba(255,255,255,.15);background:#0e1015;color:#fff;text-align:center;font-size:1.2rem;letter-spacing:4px;margin-bottom:10px}
+  .err{color:#f87171;font-size:.8rem;min-height:18px;margin-top:6px}
+</style>
+</head>
+<body>
+<div class="card" id="pinBox">
+  <h1>MusicDL 手机遥控器</h1>
+  <input id="pinInput" type="text" inputmode="numeric" maxlength="6" placeholder="输入 6 位 PIN">
+  <button class="primary" style="width:100%" onclick="savePin()">连接</button>
+  <div class="err" id="pinErr"></div>
+</div>
+<div class="card" id="ctrlBox" style="display:none">
+  <h1>MusicDL Remote</h1>
+  <div class="title" id="rTitle">未在播放</div>
+  <div class="sub" id="rSub">--</div>
+  <div class="controls">
+    <button onclick="sendCmd('prev')">⏮</button>
+    <button class="primary" id="rPlayBtn" onclick="sendCmd('play_pause')">▶</button>
+    <button onclick="sendCmd('next')">⏭</button>
+  </div>
+  <div style="text-align:left;font-size:.75rem;color:#9ca3af;margin-bottom:4px">音量</div>
+  <input id="rVol" type="range" min="0" max="1" step="0.02" onchange="sendCmd('volume',parseFloat(this.value))">
+  <div class="err" id="ctrlErr"></div>
+</div>
+<script>
+let pin = sessionStorage.getItem('musicdl_remote_pin') || '';
+function savePin(){
+  pin = document.getElementById('pinInput').value.trim();
+  if(!pin) return;
+  sessionStorage.setItem('musicdl_remote_pin', pin);
+  sendCmd('state');
+}
+async function sendCmd(action, value){
+  try{
+    const r = await fetch('/api/remote/cmd',{
+      method:'POST',
+      headers:{'Content-Type':'application/json','X-Remote-Pin':pin},
+      body:JSON.stringify({action, value})
+    });
+    if(r.status===401){
+      document.getElementById('pinBox').style.display='block';
+      document.getElementById('ctrlBox').style.display='none';
+      document.getElementById('pinErr').textContent='PIN 码不正确';
+      return;
+    }
+    const d = await r.json();
+    document.getElementById('pinBox').style.display='none';
+    document.getElementById('ctrlBox').style.display='block';
+    document.getElementById('ctrlErr').textContent='';
+    const st = d.state || {};
+    const t = st.track || {};
+    document.getElementById('rTitle').textContent = t.title || st.current_file || '未在播放';
+    document.getElementById('rSub').textContent = t.artist || (st.status==='playing'?'播放中':'已暂停');
+    document.getElementById('rPlayBtn').textContent = st.status==='playing'?'⏸':'▶';
+    if(st.volume!=null) document.getElementById('rVol').value = st.volume;
+  }catch(e){
+    document.getElementById('ctrlErr').textContent='连接失败';
+  }
+}
+if(pin) sendCmd('state');
+setInterval(()=>{ if(document.getElementById('ctrlBox').style.display==='block') sendCmd('state'); }, 2500);
+</script>
+</body>
+</html>"""
 
 
 def _cache_put(entry: dict[str, Any]) -> str:
@@ -234,15 +329,24 @@ class _WebAppState:
         manifest_path: Path = DEFAULT_MANIFEST_PATH,
         download_db_path: Path | None = None,
         library_db_path: Path | None = None,
+        analytics_db_path: Path | None = None,
         enable_media_controller: bool = True,
     ) -> None:
         self.music_dir = music_dir
         self.manifest_path = manifest_path
+        self.server_port = DEFAULT_PORT
+        self.remote_pin = f"{secrets.randbelow(1000000):06d}"
+        self._shutdown_event = threading.Event()
+        self._sse_lock = threading.Lock()
+        self._sse_queues: list[queue.Queue[str]] = []
+        self.menubar: Any = None
+
         self.library = LibraryIndex(
             music_dir=music_dir,
             db_path=library_db_path,
             manifest_path=manifest_path,
         )
+        self.analytics = AnalyticsStore(db_path=analytics_db_path)
         self.player = AudioPlayer(music_dir=music_dir)
         self.playlists = PlaylistStore(music_dir=music_dir)
         self.downloads = DownloadQueueManager(
@@ -251,6 +355,10 @@ class _WebAppState:
             on_complete=self._on_download_complete,
         )
         self._last_recent_file: str | None = None
+        self._active_play_file: str | None = None
+        self._active_play_meta: dict[str, Any] = {}
+        self._active_play_started: float = 0.0
+        self._active_play_dur: float = 0.0
         self._quality_lock = threading.Lock()
         self._quality_batch: dict[str, Any] = {
             "running": False,
@@ -265,15 +373,66 @@ class _WebAppState:
             self.media_controller = MacOSMediaController(self.player)
             self.player.add_listener(self.media_controller.on_player_event)
 
+    def _broadcast_sse(self, event_type: str, payload: dict[str, Any]) -> None:
+        msg = json.dumps({"event": event_type, "state": payload}, ensure_ascii=False)
+        with self._sse_lock:
+            dead: list[queue.Queue[str]] = []
+            for q in self._sse_queues:
+                try:
+                    q.put_nowait(msg)
+                except queue.Full:
+                    dead.append(q)
+            for q in dead:
+                try:
+                    self._sse_queues.remove(q)
+                except ValueError:
+                    pass
+
+    def _flush_active_play(self) -> None:
+        if not self._active_play_file or self._active_play_started <= 0:
+            return
+        listened = max(0.0, time.time() - self._active_play_started)
+        if listened >= 5.0:
+            dur = max(0.0, self._active_play_dur)
+            completed = (dur > 0 and listened >= max(30.0, dur * 0.75)) or listened >= 180.0
+            skipped = (not completed) and (listened < min(20.0, dur * 0.25 if dur > 0 else 20.0))
+            try:
+                self.analytics.record_play(
+                    self._active_play_file,
+                    meta=self._active_play_meta,
+                    listened_sec=round(listened, 1),
+                    completed=completed,
+                    skipped=skipped,
+                )
+            except Exception:
+                pass
+        self._active_play_file = None
+        self._active_play_meta = {}
+        self._active_play_started = 0.0
+        self._active_play_dur = 0.0
+
     def _on_player_event(self, event_type: str, snapshot: dict[str, Any]) -> None:
+        cur = snapshot.get("current_file")
+        status = snapshot.get("status")
         if event_type == "track_changed":
-            cur = snapshot.get("current_file")
+            if cur and cur != self._active_play_file:
+                self._flush_active_play()
+                self._active_play_file = str(cur)
+                self._active_play_meta = dict(snapshot.get("track") or {})
+                self._active_play_started = time.time()
+                self._active_play_dur = float(snapshot.get("duration") or 0.0)
             if cur and cur != self._last_recent_file:
                 self._last_recent_file = str(cur)
                 try:
                     self.playlists.record_recent(str(cur))
                 except Exception:
                     pass
+        elif event_type == "playback_ready":
+            if cur == self._active_play_file:
+                self._active_play_dur = float(snapshot.get("duration") or self._active_play_dur)
+        elif event_type == "state_changed" and status == "stopped":
+            self._flush_active_play()
+        self._broadcast_sse(event_type, snapshot)
 
     def _on_download_complete(self, saved_path: Path, play_after: bool) -> tuple[str, bool, str]:
         summary = ""
@@ -304,6 +463,13 @@ class _WebAppState:
         return rel, played, summary
 
     def shutdown(self) -> None:
+        self._shutdown_event.set()
+        self._flush_active_play()
+        if self.menubar is not None:
+            try:
+                self.menubar.shutdown()
+            except Exception:
+                pass
         if self.media_controller is not None:
             try:
                 self.media_controller.shutdown()
@@ -311,6 +477,10 @@ class _WebAppState:
                 pass
         try:
             self.downloads.shutdown()
+        except Exception:
+            pass
+        try:
+            self.analytics.close()
         except Exception:
             pass
         try:
@@ -517,6 +687,89 @@ def _make_handler(state: _WebAppState) -> type[BaseHTTPRequestHandler]:
             try:
                 if path == "/" or path == "/index.html":
                     self._send_html(UI_HTML_PATH)
+                    return
+
+                if path == "/remote":
+                    raw = _REMOTE_HTML.encode("utf-8")
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+
+                if path == "/api/events":
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Connection", "keep-alive")
+                    self.end_headers()
+                    sub_q: queue.Queue[str] = queue.Queue(maxsize=32)
+                    with state._sse_lock:
+                        state._sse_queues.append(sub_q)
+                    try:
+                        init_msg = json.dumps({"event": "state", "state": state.player.get_state()}, ensure_ascii=False)
+                        self.wfile.write(f"data: {init_msg}\n\n".encode("utf-8"))
+                        self.wfile.flush()
+                        last_ping = time.monotonic()
+                        while not state._shutdown_event.is_set():
+                            try:
+                                msg = sub_q.get(timeout=0.5)
+                                self.wfile.write(f"data: {msg}\n\n".encode("utf-8"))
+                                self.wfile.flush()
+                            except queue.Empty:
+                                if time.monotonic() - last_ping >= 15.0:
+                                    self.wfile.write(b": ping\n\n")
+                                    self.wfile.flush()
+                                    last_ping = time.monotonic()
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        pass
+                    finally:
+                        with state._sse_lock:
+                            try:
+                                state._sse_queues.remove(sub_q)
+                            except ValueError:
+                                pass
+                    return
+
+                if path == "/api/analytics/report":
+                    try:
+                        days = max(1, min(3650, int(qs.get("days", ["365"])[0] or 365)))
+                    except ValueError:
+                        days = 365
+                    self._send_json(state.analytics.get_report(days=days))
+                    return
+
+                if path == "/api/discover/daily":
+                    try:
+                        limit = max(1, min(100, int(qs.get("limit", ["20"])[0] or 20)))
+                    except ValueError:
+                        limit = 20
+                    tracks = state.analytics.get_daily_recommendations(state.library, limit=limit)
+                    self._send_json({"tracks": tracks})
+                    return
+
+                if path == "/api/discover/radio":
+                    seed = (qs.get("seed", [""])[0] or "").strip() or None
+                    try:
+                        limit = max(1, min(100, int(qs.get("limit", ["25"])[0] or 25)))
+                    except ValueError:
+                        limit = 25
+                    tracks = state.analytics.get_personal_radio(state.library, seed_file=seed, limit=limit)
+                    self._send_json({"tracks": tracks})
+                    return
+
+                if path == "/api/remote/info":
+                    lan_ip = _detect_lan_ip()
+                    self._send_json(
+                        {
+                            "lan_ip": lan_ip,
+                            "port": state.server_port,
+                            "url": f"http://{lan_ip}:{state.server_port}/remote",
+                            "pin": state.remote_pin,
+                        }
+                    )
                     return
 
                 if path == "/api/status":
@@ -1239,6 +1492,36 @@ def _make_handler(state: _WebAppState) -> type[BaseHTTPRequestHandler]:
                     self._send_json({"ok": True, "file": resolved.name})
                     return
 
+                if path == "/api/remote/cmd":
+                    req_pin = (self.headers.get("X-Remote-Pin") or str(body.get("pin") or "")).strip()
+                    if not req_pin or req_pin != state.remote_pin:
+                        self._send_json({"error": "PIN 校验失败"}, status=HTTPStatus.UNAUTHORIZED)
+                        return
+                    action = str(body.get("action") or "state").strip().lower()
+                    if action == "play_pause":
+                        st = state.player.toggle_pause()
+                    elif action == "next":
+                        st = state.player.next_track()
+                    elif action == "prev":
+                        st = state.player.prev_track()
+                    elif action == "volume":
+                        val = float(body.get("value") if body.get("value") is not None else 0.75)
+                        st = state.player.set_volume(volume=val)
+                    else:
+                        st = state.player.get_state()
+                    self._send_json({"ok": True, "state": st})
+                    return
+
+                if path == "/api/menubar/lyric":
+                    text = str(body.get("text") or "")
+                    if state.menubar is not None:
+                        try:
+                            state.menubar.set_lyric_line(text)
+                        except Exception:
+                            pass
+                    self._send_json({"ok": True})
+                    return
+
                 if path == "/api/foobar/open":
                     subprocess.run(["open", "-a", "foobar2000"], check=False)
                     self._send_json({"ok": True})
@@ -1298,7 +1581,8 @@ def run_web_server(
 ) -> int:
     state = _WebAppState(music_dir=Path(music_dir))
     server = ThreadingHTTPServer((host, port), _make_handler(state))
-    url = f"http://{host}:{port}/"
+    state.server_port = int(server.server_address[1])
+    url = f"http://{host}:{state.server_port}/"
     print(f"MusicDL Studio 已启动: {url}")
     print(f"音乐目录: {state.music_dir}")
     print("按 Ctrl+C 停止服务。")

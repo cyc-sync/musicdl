@@ -765,6 +765,19 @@ tr:hover td{background:var(--surface-hover)}
 .imp-diff-list{max-height:240px;overflow-y:auto;border:1px solid var(--border);border-radius:8px;padding:6px;background:rgba(0,0,0,.18)}
 .imp-row{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:5px 8px;border-radius:6px;font-size:.78rem}
 .imp-row:nth-child(odd){background:rgba(255,255,255,.02)}
+.disc-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px;margin-bottom:16px}
+.disc-card{background:rgba(255,255,255,.04);border:1px solid var(--border);border-radius:12px;padding:14px 16px;display:flex;flex-direction:column;gap:8px}
+.disc-card h3{font-size:.95rem;margin:0;color:var(--text)}
+.disc-card p{font-size:.76rem;color:var(--text3);margin:0;line-height:1.45}
+.hour-bars{display:flex;align-items:flex-end;gap:3px;height:84px;padding:8px 4px 0}
+.hour-bar{flex:1;background:rgba(99,102,241,.55);border-radius:3px 3px 0 0;min-height:2px;transition:height .2s}
+.hour-bar:hover{background:#818cf8}
+.report-tabs{display:flex;gap:6px}
+.report-tabs button.active{background:var(--accent);color:#fff;border-color:var(--accent)}
+.cmd-list{max-height:320px;overflow-y:auto;display:flex;flex-direction:column;gap:3px;margin-top:6px}
+.cmd-item{display:flex;align-items:center;justify-content:space-between;padding:8px 10px;border-radius:8px;cursor:pointer;font-size:.83rem;color:var(--text)}
+.cmd-item:hover,.cmd-item.active{background:var(--accent-soft);color:#fff}
+.cmd-item small{color:var(--text3);font-size:.72rem}
 
 /* Context Menu */
 #ctx-menu{
@@ -887,6 +900,10 @@ tr:hover td{background:var(--surface-hover)}
       <div class="nav-item" data-view="quality">
         <span class="nav-ico"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3l7 4v5c0 5-3.5 8.5-7 9-3.5-.5-7-4-7-9V7l7-4z"/><polyline points="9 12 11 14 15 10"/></svg></span>
         <span class="nav-label">质量档案</span>
+      </div>
+      <div class="nav-item" data-view="discover">
+        <span class="nav-ico"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2l2.4 7.4H22l-6.2 4.5 2.4 7.4L12 16.8l-6.2 4.5 2.4-7.4L2 9.4h7.6z"/></svg></span>
+        <span class="nav-label">发现与报告</span>
       </div>
     </nav>
 
@@ -1035,6 +1052,43 @@ tr:hover td{background:var(--surface-hover)}
           <input type="text" id="artistQuery" placeholder="搜索歌手..." style="width:210px">
         </div>
         <div class="media-grid" id="artistGrid"></div>
+      </section>
+
+      <!-- View 7: Discover & Analytics Report -->
+      <section class="view-panel" id="view-discover">
+        <div class="view-header-row">
+          <h2 class="view-title">发现与本地听歌报告</h2>
+          <div class="report-tabs" id="reportTabs">
+            <button class="glass sm" data-days="7">近 7 天</button>
+            <button class="glass sm" data-days="30">近 30 天</button>
+            <button class="glass sm active" data-days="365">年度报告</button>
+          </div>
+        </div>
+        <div style="overflow-y:auto;flex:1;min-height:0;padding-bottom:24px">
+          <div class="disc-grid">
+            <div class="disc-card">
+              <h3>每日推荐</h3>
+              <p>基于本地听歌偏好、未听发现与 Hi-Res 权重生成，数据完全不出本机。</p>
+              <button class="primary sm pill-btn" id="btnPlayDaily" style="align-self:flex-start">一键播放 20 首</button>
+            </div>
+            <div class="disc-card">
+              <h3>私人电台</h3>
+              <p>围绕当前歌曲或常听歌手自动串联相似曲目。</p>
+              <button class="glass sm pill-btn" id="btnPlayRadio" style="align-self:flex-start">开启电台</button>
+            </div>
+            <div class="disc-card">
+              <h3>手机遥控器</h3>
+              <p id="remoteInfoText">正在读取局域网地址...</p>
+              <button class="glass sm" id="btnCopyRemote" style="align-self:flex-start">复制地址</button>
+            </div>
+          </div>
+          <div class="q-cards" id="reportCards"></div>
+          <div class="disc-card" style="margin-bottom:14px">
+            <h3>24 小时听歌分布</h3>
+            <div class="hour-bars" id="reportHourBars"></div>
+          </div>
+          <div class="disc-grid" id="reportTopLists"></div>
+        </div>
       </section>
 
       <!-- View 6: Quality Archive -->
@@ -1230,6 +1284,20 @@ tr:hover td{background:var(--surface-hover)}
     </div>
     <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:4px">
       <button class="primary sm pill-btn" id="btnSaveDsp">应用设置</button>
+    </div>
+  </div>
+</div>
+
+<!-- Command Palette Modal (⌘K) -->
+<div class="modal-backdrop" id="cmdPaletteModal">
+  <div class="modal-card" style="max-width:520px">
+    <div class="modal-head">
+      <h3>命令面板 <span style="font-size:.72rem;color:var(--text3);font-weight:400">⌘K</span></h3>
+      <button type="button" class="icon-btn sq" id="btnCloseCmdPalette">✕</button>
+    </div>
+    <div class="modal-body">
+      <input type="text" id="cmdPaletteInput" placeholder="输入命令或搜索本地曲目..." style="width:100%">
+      <div class="cmd-list" id="cmdPaletteList"></div>
     </div>
   </div>
 </div>
@@ -1658,6 +1726,7 @@ function switchView(view,plid=null){
   if(view==='albums') loadAlbumsView();
   if(view==='artists') loadArtistsView();
   if(view==='quality') loadQualityView();
+  if(view==='discover') loadDiscoverView();
   if(view==='tags'&&!libLoaded){libLoaded=true;loadLibrary();}
   if(view==='search'&&!lastSearchData) renderSearchEmptyState();
 }
@@ -2678,6 +2747,8 @@ function updateActiveLyric(pos){
         target.scrollIntoView({behavior:'smooth',block:'center'});
       }
     }
+    const lineText=(parsedLyrics[idx]&&parsedLyrics[idx].text)||'';
+    fetch('/api/menubar/lyric',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({text:lineText})}).catch(()=>{});
   }
 }
 
@@ -2776,14 +2847,166 @@ async function pollPlayerState(){
     updatePlayerUI();
   }catch(_){}
 }
+let sseConnected=false;
+try{
+  const es=new EventSource('/api/events');
+  es.onopen=()=>{sseConnected=true;};
+  es.onmessage=e=>{
+    try{
+      const payload=JSON.parse(e.data);
+      if(payload&&payload.state&&engineMode==='coreaudio'){
+        playerState=payload.state;
+        lastPolledPos=payload.state.position||0;
+        lastPollPerf=performance.now();
+        updatePlayerUI();
+      }
+    }catch(_){}
+  };
+  es.onerror=()=>{sseConnected=false;};
+}catch(_){}
 setInterval(()=>{
-  if(engineMode==='coreaudio') pollPlayerState();
-},700);
+  if(engineMode==='coreaudio'&&!sseConnected) pollPlayerState();
+},3000);
 setInterval(()=>{
   if(isCurrentlyPlaying()&&!isSeeking){
     updatePlayerUI();
   }
 },200);
+
+/* Discover & Local Listening Report */
+let reportDays=365;
+let lastRemoteUrl='';
+async function loadDiscoverView(){
+  const cards=document.getElementById('reportCards');
+  const bars=document.getElementById('reportHourBars');
+  const lists=document.getElementById('reportTopLists');
+  const rTxt=document.getElementById('remoteInfoText');
+  try{
+    const [rep, rem]=await Promise.all([
+      api('/api/analytics/report?days='+reportDays),
+      api('/api/remote/info'),
+    ]);
+    if(rem&&rem.url){
+      lastRemoteUrl=rem.url;
+      rTxt.textContent=`${rem.url} · PIN: ${rem.pin}`;
+    }
+    cards.innerHTML=`
+      <div class="q-card"><div class="q-card-num">${rep.total_plays||0}</div><div class="q-card-lbl">播放次数</div></div>
+      <div class="q-card ok"><div class="q-card-num">${rep.total_hours||0}h</div><div class="q-card-lbl">累计听歌时长</div></div>
+      <div class="q-card"><div class="q-card-num">${Math.round((rep.completion_rate||0)*100)}%</div><div class="q-card-lbl">完整听完率</div></div>
+      <div class="q-card"><div class="q-card-num">${rep.unique_artists||0}</div><div class="q-card-lbl">听过歌手数</div></div>`;
+    const hd=rep.hourly_distribution||[];
+    const maxH=Math.max(1,...hd);
+    bars.innerHTML=hd.map((v,h)=>`<div class="hour-bar" style="height:${Math.max(3,Math.round(v/maxH*100))}%" title="${h}:00 · ${v} 次"></div>`).join('');
+    const topA=(rep.top_artists||[]).slice(0,5).map((a,i)=>`<div class="imp-row"><span>${i+1}. ${escapeHtml(a.artist)}</span><small>${a.plays} 次</small></div>`).join('')||'<div style="color:var(--text3);font-size:.78rem">暂无听歌数据</div>';
+    const topT=(rep.top_tracks||[]).slice(0,5).map((t,i)=>`<div class="imp-row"><span>${i+1}. ${escapeHtml(t.title||t.file)}</span><small>${t.plays} 次</small></div>`).join('')||'<div style="color:var(--text3);font-size:.78rem">暂无听歌数据</div>';
+    lists.innerHTML=`<div class="disc-card"><h3>最常听歌手</h3>${topA}</div><div class="disc-card"><h3>最常听曲目</h3>${topT}</div>`;
+  }catch(e){
+    cards.innerHTML=`<div style="color:#f87171;font-size:.82rem">报告加载失败: ${escapeHtml(e.message)}</div>`;
+  }
+}
+document.getElementById('reportTabs')?.addEventListener('click',e=>{
+  const btn=e.target.closest('button[data-days]');
+  if(!btn) return;
+  reportDays=parseInt(btn.dataset.days,10)||365;
+  document.querySelectorAll('#reportTabs button').forEach(b=>b.classList.toggle('active',b===btn));
+  loadDiscoverView();
+});
+document.getElementById('btnPlayDaily')?.addEventListener('click',async()=>{
+  try{
+    const r=await api('/api/discover/daily?limit=20');
+    const files=(r.tracks||[]).map(t=>t.file).filter(Boolean);
+    if(!files.length){toast('曲库暂无可推荐曲目','error');return;}
+    await playTrack(files[0],files,0);
+    toast(`已开始播放每日推荐（${files.length} 首）`,'success');
+  }catch(e){toast(e.message,'error');}
+});
+document.getElementById('btnPlayRadio')?.addEventListener('click',async()=>{
+  try{
+    const seed=playerState.current_file||'';
+    const qs=new URLSearchParams({limit:'25'});
+    if(seed) qs.set('seed',seed);
+    const r=await api('/api/discover/radio?'+qs.toString());
+    const files=(r.tracks||[]).map(t=>t.file).filter(Boolean);
+    if(!files.length){toast('曲库暂无可播放曲目','error');return;}
+    await playTrack(files[0],files,0);
+    toast(`已开启私人电台（${files.length} 首）`,'success');
+  }catch(e){toast(e.message,'error');}
+});
+document.getElementById('btnCopyRemote')?.addEventListener('click',()=>{
+  if(!lastRemoteUrl) return;
+  navigator.clipboard?.writeText(lastRemoteUrl).then(()=>toast('已复制遥控器地址','success')).catch(()=>{});
+});
+
+/* Command Palette (⌘K) */
+const CMD_ACTIONS=[
+  {label:'播放 / 暂停',hint:'Space',run:()=>document.getElementById('btnPlayPause')?.click()},
+  {label:'下一首',hint:'Shift+→',run:()=>document.getElementById('btnNext')?.click()},
+  {label:'切到发现与报告',hint:'视图',run:()=>switchView('discover')},
+  {label:'切到无损质量档案',hint:'视图',run:()=>switchView('quality')},
+  {label:'切到专辑墙',hint:'视图',run:()=>switchView('albums')},
+  {label:'切到歌手页',hint:'视图',run:()=>switchView('artists')},
+  {label:'增量扫描曲库',hint:'SQLite',run:async()=>{const r=await api('/api/library/sync',{method:'POST',body:'{}'});toast(`同步完成: 新增${r.added} 更新${r.updated} 删除${r.removed}`,'success');}},
+  {label:'导入在线歌单',hint:'网易云',run:()=>document.getElementById('btnImportOnline')?.click()},
+  {label:'切换独占模式 (CoreAudio Hog)',hint:'音频',run:async()=>{const next=!playerState.exclusive_mode;const r=await api('/api/player/config',{method:'POST',body:JSON.stringify({exclusive_mode:next})});if(r.state)playerState=r.state;updatePlayerUI();toast(next?'已开启独占模式':'已关闭独占模式','success');}},
+];
+let cmdItems=[];
+let cmdSelIdx=0;
+function openCmdPalette(){
+  const modal=document.getElementById('cmdPaletteModal');
+  if(!modal) return;
+  modal.classList.add('open');
+  const inp=document.getElementById('cmdPaletteInput');
+  inp.value='';
+  renderCmdPalette('');
+  setTimeout(()=>inp.focus(),20);
+}
+function closeCmdPalette(){
+  document.getElementById('cmdPaletteModal')?.classList.remove('open');
+}
+function renderCmdPalette(query){
+  const q=(query||'').trim().toLowerCase();
+  const list=document.getElementById('cmdPaletteList');
+  if(!list) return;
+  const acts=CMD_ACTIONS.filter(a=>!q||a.label.toLowerCase().includes(q));
+  const tracks=[];
+  if(q){
+    for(const [f,t] of trackMap.entries()){
+      const name=t.title||f;
+      if((name+' '+(t.artist||'')).toLowerCase().includes(q)){
+        tracks.push({label:`▶ ${name}`,hint:t.artist||'本地曲目',run:()=>playTrack(f)});
+        if(tracks.length>=8) break;
+      }
+    }
+  }
+  cmdItems=[...acts,...tracks];
+  cmdSelIdx=0;
+  list.innerHTML=cmdItems.map((it,i)=>`<div class="cmd-item${i===0?' active':''}" data-cmd-idx="${i}"><span>${escapeHtml(it.label)}</span><small>${escapeHtml(it.hint||'')}</small></div>`).join('')||'<div style="padding:18px;text-align:center;color:var(--text3);font-size:.8rem">无匹配命令</div>';
+}
+document.getElementById('btnCloseCmdPalette')?.addEventListener('click',closeCmdPalette);
+document.getElementById('cmdPaletteInput')?.addEventListener('input',e=>renderCmdPalette(e.target.value));
+document.getElementById('cmdPaletteInput')?.addEventListener('keydown',e=>{
+  if(e.key==='Escape'){closeCmdPalette();return;}
+  if(e.key==='ArrowDown'){e.preventDefault();cmdSelIdx=Math.min(cmdItems.length-1,cmdSelIdx+1);}
+  else if(e.key==='ArrowUp'){e.preventDefault();cmdSelIdx=Math.max(0,cmdSelIdx-1);}
+  else if(e.key==='Enter'){e.preventDefault();const it=cmdItems[cmdSelIdx];closeCmdPalette();if(it)it.run();return;}
+  else return;
+  document.querySelectorAll('#cmdPaletteList .cmd-item').forEach((el,i)=>el.classList.toggle('active',i===cmdSelIdx));
+});
+document.getElementById('cmdPaletteList')?.addEventListener('click',e=>{
+  const el=e.target.closest('.cmd-item[data-cmd-idx]');
+  if(!el) return;
+  const it=cmdItems[parseInt(el.dataset.cmdIdx,10)];
+  closeCmdPalette();
+  if(it) it.run();
+});
+document.addEventListener('keydown',e=>{
+  if((e.metaKey||e.ctrlKey)&&e.key.toLowerCase()==='k'){
+    e.preventDefault();
+    const open=document.getElementById('cmdPaletteModal')?.classList.contains('open');
+    if(open) closeCmdPalette(); else openCmdPalette();
+  }
+});
 
 function buildBrowserAudioUrl(file){
   const isDsf=file.toLowerCase().endsWith('.dsf');

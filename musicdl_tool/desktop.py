@@ -7,6 +7,7 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 
 from .fake_lossless import DEFAULT_MUSIC_DIR
+from .menubar import MacOSMenuBarController
 from .web import DEFAULT_HOST, DEFAULT_PORT, _WebAppState, _make_handler
 
 
@@ -25,7 +26,12 @@ def run_desktop_app(
         server = ThreadingHTTPServer((host, 0), handler)
 
     actual_port = int(server.server_address[1])
+    state.server_port = actual_port
     url = f"http://{host}:{actual_port}/"
+
+    menubar = MacOSMenuBarController(state.player)
+    state.menubar = menubar
+    state.player.add_listener(menubar.on_player_event)
 
     server_thread = threading.Thread(target=server.serve_forever, daemon=True, name="musicdl-http")
     server_thread.start()
@@ -42,7 +48,7 @@ def run_desktop_app(
             min_size=(960, 640),
             background_color="#0e1015",
         )
-        webview.start()
+        webview.start(func=lambda: menubar.activate())
     finally:
         state.shutdown()
         server.shutdown()
