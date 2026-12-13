@@ -56,7 +56,7 @@ _AUDIO_MIME_MAP = {
     ".dsf": "audio/wav",
 }
 
-DEFAULT_HOST = "127.0.0.1"
+DEFAULT_HOST = "0.0.0.0"
 DEFAULT_PORT = 18765
 DEFAULT_MANIFEST_PATH = PROJECT_ROOT / "data" / "tags_manifest.json"
 UI_HTML_PATH = Path(__file__).with_name("web_ui.html")
@@ -1573,6 +1573,11 @@ def _make_handler(state: _WebAppState) -> type[BaseHTTPRequestHandler]:
     return MusicDLWebHandler
 
 
+def _local_ui_url(host: str, port: int) -> str:
+    ui_host = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
+    return f"http://{ui_host}:{port}/"
+
+
 def run_web_server(
     host: str = DEFAULT_HOST,
     port: int = DEFAULT_PORT,
@@ -1582,7 +1587,7 @@ def run_web_server(
     state = _WebAppState(music_dir=Path(music_dir))
     server = ThreadingHTTPServer((host, port), _make_handler(state))
     state.server_port = int(server.server_address[1])
-    url = f"http://{host}:{state.server_port}/"
+    url = _local_ui_url(host, state.server_port)
     print(f"MusicDL Studio 已启动: {url}")
     print(f"音乐目录: {state.music_dir}")
     print("按 Ctrl+C 停止服务。")

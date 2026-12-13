@@ -84,6 +84,7 @@ def search_netease(query: str, limit: int = 6, client: httpx.Client | None = Non
                 pic = "https://" + pic[len("http://") :]
             out.append(
                 {
+                    "id": s.get("id"),
                     "source": "netease",
                     "title": str(s.get("name") or "").strip(),
                     "artist": " / ".join(str(a.get("name") or "").strip() for a in ar if a.get("name")),

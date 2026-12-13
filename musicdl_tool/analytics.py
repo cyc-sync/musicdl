@@ -270,7 +270,7 @@ class AnalyticsStore:
                 if (
                     sample_rate > 48000
                     or bits >= 24
-                    or lossless_verdict in ("lossless", "true_lossless", "real_lossless")
+                    or lossless_verdict in ("likely_lossless", "lossless", "true_lossless", "real_lossless")
                 )
                 else 0.0
             )

@@ -15,6 +15,24 @@ from .tags import AUDIO_EXTS, detect_issues, read_tags
 
 DEFAULT_LIBRARY_DB_PATH = PROJECT_ROOT / "data" / "library.db"
 
+TRUE_LOSSLESS_VERDICTS = (
+    "likely_lossless",
+    "lossless",
+    "true_lossless",
+    "real_lossless",
+)
+FAKE_LOSSLESS_VERDICTS = (
+    "fake_upsampled",
+    "fake_lossy_transcode",
+    "suspicious_cutoff",
+    "suspect",
+    "fake",
+    "lossy_transcode",
+    "fake_lossless",
+    "suspected_fake",
+    "suspect_fake",
+)
+
 
 def _parse_leading_int(val: str) -> int:
     """Extract the leading integer before '/' or '-' from a track/disc number string."""
@@ -859,14 +877,18 @@ class LibraryIndex:
                     "ORDER BY sample_rate DESC, bits_per_sample DESC, file ASC"
                 ).fetchall()
             elif smart_id == "true_lossless":
+                placeholders = ",".join("?" for _ in TRUE_LOSSLESS_VERDICTS)
                 rows = self._conn.execute(
-                    "SELECT * FROM tracks WHERE lossless_verdict IN ('lossless', 'true_lossless', 'real_lossless') "
-                    "ORDER BY file ASC"
+                    f"SELECT * FROM tracks WHERE lossless_verdict IN ({placeholders}) "
+                    "ORDER BY file ASC",
+                    TRUE_LOSSLESS_VERDICTS,
                 ).fetchall()
             elif smart_id == "suspect_fake":
+                placeholders = ",".join("?" for _ in FAKE_LOSSLESS_VERDICTS)
                 rows = self._conn.execute(
-                    "SELECT * FROM tracks WHERE lossless_verdict IN ('suspect', 'fake', 'lossy_transcode', 'fake_lossless', 'suspected_fake', 'suspect_fake') "
-                    "ORDER BY lossless_cutoff_hz ASC, file ASC"
+                    f"SELECT * FROM tracks WHERE lossless_verdict IN ({placeholders}) "
+                    "ORDER BY lossless_cutoff_hz ASC, file ASC",
+                    FAKE_LOSSLESS_VERDICTS,
                 ).fetchall()
             elif smart_id == "missing_tags":
                 rows = self._conn.execute(
@@ -889,10 +911,12 @@ class LibraryIndex:
                     "SELECT COUNT(*) FROM tracks WHERE sample_rate > 48000 OR bits_per_sample >= 24"
                 ).fetchone()[0],
                 "true_lossless": self._conn.execute(
-                    "SELECT COUNT(*) FROM tracks WHERE lossless_verdict IN ('lossless', 'true_lossless', 'real_lossless')"
+                    f"SELECT COUNT(*) FROM tracks WHERE lossless_verdict IN ({','.join('?' for _ in TRUE_LOSSLESS_VERDICTS)})",
+                    TRUE_LOSSLESS_VERDICTS,
                 ).fetchone()[0],
                 "suspect_fake": self._conn.execute(
-                    "SELECT COUNT(*) FROM tracks WHERE lossless_verdict IN ('suspect', 'fake', 'lossy_transcode', 'fake_lossless', 'suspected_fake', 'suspect_fake')"
+                    f"SELECT COUNT(*) FROM tracks WHERE lossless_verdict IN ({','.join('?' for _ in FAKE_LOSSLESS_VERDICTS)})",
+                    FAKE_LOSSLESS_VERDICTS,
                 ).fetchone()[0],
                 "missing_tags": self._conn.execute(
                     "SELECT COUNT(*) FROM tracks WHERE issues_json != '[]' AND issues_json != ''"
@@ -928,8 +952,8 @@ class LibraryIndex:
 
     def get_quality_summary(self) -> dict[str, Any]:
         lossless_exts = {".flac", ".wav", ".alac", ".ape"}
-        true_set = {"lossless", "true_lossless", "real_lossless"}
-        fake_set = {"suspect", "fake", "lossy_transcode", "fake_lossless", "suspected_fake", "suspect_fake"}
+        true_set = set(TRUE_LOSSLESS_VERDICTS)
+        fake_set = set(FAKE_LOSSLESS_VERDICTS)
         with self._lock:
             rows = self._conn.execute("SELECT * FROM tracks ORDER BY file ASC").fetchall()
 

@@ -8,7 +8,7 @@ from pathlib import Path
 
 from .fake_lossless import DEFAULT_MUSIC_DIR
 from .menubar import MacOSMenuBarController
-from .web import DEFAULT_HOST, DEFAULT_PORT, _WebAppState, _make_handler
+from .web import DEFAULT_HOST, DEFAULT_PORT, _WebAppState, _local_ui_url, _make_handler
 
 
 def run_desktop_app(
@@ -27,9 +27,28 @@ def run_desktop_app(
 
     actual_port = int(server.server_address[1])
     state.server_port = actual_port
-    url = f"http://{host}:{actual_port}/"
+    url = _local_ui_url(host, actual_port)
 
-    menubar = MacOSMenuBarController(state.player)
+    window_ref: list[object | None] = [None]
+
+    def _show_window() -> None:
+        win = window_ref[0]
+        if win is not None:
+            try:
+                if hasattr(win, "restore"):
+                    win.restore()
+                if hasattr(win, "show"):
+                    win.show()
+            except Exception:
+                pass
+        try:
+            from AppKit import NSApplication
+
+            NSApplication.sharedApplication().activateIgnoringOtherApps_(True)
+        except Exception:
+            pass
+
+    menubar = MacOSMenuBarController(state.player, on_show_window=_show_window)
     state.menubar = menubar
     state.player.add_listener(menubar.on_player_event)
 
@@ -40,7 +59,7 @@ def run_desktop_app(
     print(f"音乐目录: {state.music_dir}")
 
     try:
-        webview.create_window(
+        window_ref[0] = webview.create_window(
             title="MusicDL Studio",
             url=url,
             width=1360,

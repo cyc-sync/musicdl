@@ -112,9 +112,19 @@ def postprocess_track(
     if lossless:
         verdict = lossless.get("verdict", "")
         cutoff_hz = lossless.get("cutoff_hz")
-        if verdict in ("lossless", "true_lossless"):
+        if verdict in ("likely_lossless", "lossless", "true_lossless", "real_lossless"):
             parts.append("真无损")
-        elif verdict in ("suspect", "fake", "lossy_transcode"):
+        elif verdict in (
+            "fake_upsampled",
+            "fake_lossy_transcode",
+            "suspicious_cutoff",
+            "suspect",
+            "fake",
+            "lossy_transcode",
+            "fake_lossless",
+            "suspected_fake",
+            "suspect_fake",
+        ):
             if cutoff_hz:
                 cutoff_khz = round(cutoff_hz / 1000, 1)
                 parts.append(f"疑似假无损({cutoff_khz}kHz)")

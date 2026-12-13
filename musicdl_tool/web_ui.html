@@ -1787,7 +1787,7 @@ async function loadQualityView(){
     tbl.innerHTML=`<table class="data-table"><thead><tr><th>曲目</th><th>歌手</th><th>格式</th><th>判定</th><th>截止频率</th><th>操作</th></tr></thead><tbody>`+
       rows.map(t=>{
         const v=String(t.lossless_verdict||'');
-        const isFake=/suspect|fake|transcode/i.test(v);
+        const isFake=/suspect|suspicious|fake|transcode|upsampled/i.test(v);
         const badge=isFake?'<span class="badge" style="background:rgba(239,68,68,.18);color:#f87171">疑似假无损</span>':'<span class="badge badge-green">真无损</span>';
         const hz=t.lossless_cutoff_hz?`${(t.lossless_cutoff_hz/1000).toFixed(1)} kHz`:'--';
         const qStr=[t.artist,t.title].filter(Boolean).join(' ')||t.file;
@@ -1810,9 +1810,9 @@ document.getElementById('qualityTable')?.addEventListener('click',e=>{
   const q=btn.dataset.qSearch||'';
   if(!q) return;
   switchView('search');
-  const inp=document.getElementById('searchQuery');
+  const inp=document.getElementById('globalSearchInput');
   if(inp) inp.value=q;
-  document.getElementById('btnRunSearch')?.click();
+  doSearch(q);
 });
 document.getElementById('btnQualityRefresh')?.addEventListener('click',loadQualityView);
 document.getElementById('btnQualityBatch')?.addEventListener('click',async()=>{
@@ -3444,10 +3444,8 @@ refreshDownloads(true);
 
 /* Keyboard Shortcuts */
 document.addEventListener('keydown',e=>{
-  if((e.metaKey||e.ctrlKey)&&e.key.toLowerCase()==='k'){
-    e.preventDefault();globalSearchInput.focus();globalSearchInput.select();return;
-  }
   if(e.key==='Escape'){
+    if(document.getElementById('cmdPaletteModal')?.classList.contains('open')){closeCmdPalette();return;}
     if(document.getElementById('modal-overlay')){closeModal();return;}
     if(ctxMenu.classList.contains('open')){closeContextMenu();return;}
     if(document.getElementById('queue-drawer').classList.contains('open')){document.getElementById('queue-drawer').classList.remove('open');return;}
