@@ -10,6 +10,7 @@ import re
 import secrets
 import socket
 import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -30,29 +31,14 @@ from .library_db import LibraryIndex
 from .lossless_check import check_lossless
 from .lyrics import get_lyrics as fetch_track_lyrics, set_lrc_offset
 from .macos_media import MacOSMediaController
-from .player import (
-    AudioPlayer,
-    extract_cover,
-    extract_lyrics,
-    list_output_devices,
-    transcode_wav_stream,
-)
+from .player import (AudioPlayer, extract_cover, extract_lyrics, list_output_devices, transcode_wav_stream,)
 from .playlist_import import fetch_online_playlist, match_playlist_against_library
-from .playlists import PlaylistStore
+from .playlists import PlaylistStore, normalize_track_path, scan_folder_audio_files
 from .postprocess import postprocess_track
 from .source_health import LOSSLESS_EXTS as _SH_LOSSLESS_EXTS, SourceHealthTracker
 from .watcher import _is_foobar_running
 from .pymusicdl_client import PyMusicDLClient
-from .tags import (
-    ALLOWED_TAG_KEYS,
-    batch_update_tags,
-    detect_issues,
-    list_tag_backups,
-    read_tags,
-    rollback_tag_backup,
-    scan_library,
-    write_tags,
-)
+from .tags import (ALLOWED_TAG_KEYS, AUDIO_EXTS, batch_update_tags, detect_issues, list_tag_backups, read_tags, rollback_tag_backup, scan_library, write_tags,)
 
 _AUDIO_MIME_MAP = {
     ".flac": "audio/flac",
@@ -71,21 +57,28 @@ DEFAULT_HOST = "0.0.0.0"
 DEFAULT_PORT = 18765
 DEFAULT_MANIFEST_PATH = PROJECT_ROOT / "data" / "tags_manifest.json"
 UI_HTML_PATH = Path(__file__).with_name("web_ui.html")
+UI_STATE_PATH = PROJECT_ROOT / "data" / "ui_state.json"
+
+def _load_ui_state() -> dict[str, Any]:
+    try:
+        if UI_STATE_PATH.exists():
+            return json.loads(UI_STATE_PATH.read_text(encoding="utf-8"))
+    except Exception: pass
+    return {}
 
 _MAX_CACHE_SIZE = 200
 _SEARCH_CACHE: OrderedDict[str, dict[str, Any]] = OrderedDict()
 _SEARCH_CACHE_LOCK = threading.Lock()
 _MANIFEST_LOCK = threading.Lock()
-
+_EXT_META_CACHE: dict[tuple[str, float, int], dict[str, Any]] = {}
+_EXT_META_LOCK = threading.Lock()
 
 def _detect_lan_ip() -> str:
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
             s.connect(("8.8.8.8", 80))
             return str(s.getsockname()[0])
-    except Exception:
-        return "127.0.0.1"
-
+    except Exception: return "127.0.0.1"
 
 _REMOTE_HTML = """<!doctype html>
 <html lang="zh-CN">
@@ -168,7 +161,6 @@ setInterval(()=>{ if(document.getElementById('ctrlBox').style.display==='block')
 </body>
 </html>"""
 
-
 def _cache_put(entry: dict[str, Any]) -> str:
     cid = uuid.uuid4().hex[:16]
     with _SEARCH_CACHE_LOCK:
@@ -177,43 +169,99 @@ def _cache_put(entry: dict[str, Any]) -> str:
             _SEARCH_CACHE.popitem(last=False)
     return cid
 
-
 def _cache_get(cid: str) -> dict[str, Any] | None:
-    with _SEARCH_CACHE_LOCK:
-        return _SEARCH_CACHE.get(cid)
-
+    with _SEARCH_CACHE_LOCK: return _SEARCH_CACHE.get(cid)
 
 def _resolve_in_music_dir(rel_or_abs_path: str, music_dir: Path) -> Path:
-    if not rel_or_abs_path or not isinstance(rel_or_abs_path, str):
-        raise ValueError("缺少有效的文件路径")
+    if not rel_or_abs_path or not isinstance(rel_or_abs_path, str): raise ValueError("缺少有效的文件路径")
     base = music_dir.resolve()
     raw = Path(rel_or_abs_path)
-    candidate = raw if raw.is_absolute() else (base / raw)
-    resolved = candidate.resolve()
+    if raw.is_absolute():
+        resolved = raw.resolve()
+        if not resolved.exists() or not resolved.is_file(): raise FileNotFoundError(f"文件不存在: {rel_or_abs_path}")
+        try:
+            in_base = resolved.is_relative_to(base)
+        except AttributeError: in_base = str(base) in str(resolved)
+        if not in_base and resolved.suffix.lower() not in AUDIO_EXTS: raise ValueError(f"不支持的音频文件格式: {resolved.suffix}")
+        return resolved
+    resolved = (base / raw).resolve()
     try:
-        if not resolved.is_relative_to(base):
-            raise ValueError("文件路径超出音乐目录范围")
+        if not resolved.is_relative_to(base): raise ValueError("文件路径超出音乐目录范围")
     except AttributeError:
-        if str(base) not in str(resolved):
-            raise ValueError("文件路径超出音乐目录范围")
-    if not resolved.exists() or not resolved.is_file():
-        raise FileNotFoundError(f"文件不存在: {rel_or_abs_path}")
+        if str(base) not in str(resolved): raise ValueError("文件路径超出音乐目录范围")
+    if not resolved.exists() or not resolved.is_file(): raise FileNotFoundError(f"文件不存在: {rel_or_abs_path}")
     return resolved
 
+def _pick_folder_macos(prompt: str = "选择要导入为歌单的音乐文件夹") -> str | None:
+    safe_prompt = prompt.replace('"', '\"')
+    script = f'POSIX path of (choose folder with prompt "{safe_prompt}")'
+    proc = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, check=False,)
+    if proc.returncode != 0:
+        stderr = (proc.stderr or "").strip()
+        if "-128" in stderr or "User canceled" in stderr: return None
+        raise RuntimeError(stderr or "无法打开文件夹选择器")
+    chosen = (proc.stdout or "").strip().rstrip("/")
+    return chosen or None
+
+def _pick_audio_files_macos(prompt: str = "选择要添加的音频文件（可单选或多选）") -> list[str] | None:
+    safe_prompt = prompt.replace('"', '\"')
+    script = (
+        f'set chosenFiles to choose file with prompt "{safe_prompt}" with multiple selections allowed\n'
+        'set outPaths to ""\n'
+        'repeat with f in chosenFiles\n'
+        '  set outPaths to outPaths & (POSIX path of f) & linefeed\n'
+        'end repeat\n'
+        'return outPaths'
+    )
+    proc = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, check=False,)
+    if proc.returncode != 0:
+        stderr = (proc.stderr or "").strip()
+        if "-128" in stderr or "User canceled" in stderr: return None
+        raise RuntimeError(stderr or "无法打开文件选择器")
+    lines = [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()]
+    audio_paths = [p for p in lines if Path(p).suffix.lower() in AUDIO_EXTS]
+    return audio_paths
+
+def _read_external_track_meta(abs_path: Path) -> dict[str, Any]:
+    try:
+        st = abs_path.stat()
+        cache_key = (str(abs_path), st.st_mtime, st.st_size)
+    except OSError: cache_key = None
+    if cache_key is not None:
+        with _EXT_META_LOCK:
+            cached = _EXT_META_CACHE.get(cache_key)
+            if cached is not None: return dict(cached)
+    try:
+        item = read_tags(abs_path)
+        item["issues"] = detect_issues(item)
+    except Exception:
+        item = {
+            "ext": abs_path.suffix.lower(),
+            "title": abs_path.stem,
+            "artist": "",
+            "album": "",
+            "sample_rate": 0,
+            "bits_per_sample": 0,
+            "bitrate": 0,
+            "duration": 0,
+            "issues": [],
+        }
+    item["file"] = str(abs_path)
+    if cache_key is not None:
+        with _EXT_META_LOCK:
+            if len(_EXT_META_CACHE) > 4000: _EXT_META_CACHE.clear()
+            _EXT_META_CACHE[cache_key] = dict(item)
+    return item
 
 def _is_foobar_installed() -> bool:
     return Path("/Applications/foobar2000.app").exists()
 
-
 def _load_manifest(manifest_path: Path) -> dict[str, Any] | None:
     with _MANIFEST_LOCK:
-        if not manifest_path.exists():
-            return None
+        if not manifest_path.exists(): return None
         try:
             return json.loads(manifest_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return None
-
+        except (OSError, json.JSONDecodeError): return None
 
 def _save_manifest(manifest_path: Path, data: dict[str, Any]) -> None:
     with _MANIFEST_LOCK:
@@ -222,55 +270,33 @@ def _save_manifest(manifest_path: Path, data: dict[str, Any]) -> None:
         tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
         os.replace(tmp, manifest_path)
 
-
 def _ensure_manifest(music_dir: Path, manifest_path: Path, force_rescan: bool = False) -> dict[str, Any]:
     if not force_rescan:
         cached = _load_manifest(manifest_path)
-        if cached is not None:
-            return cached
+        if cached is not None: return cached
     if not music_dir.exists():
-        return {
-            "music_dir": str(music_dir),
-            "scanned_at": None,
-            "total_tracks": 0,
-            "flagged_tracks": 0,
-            "ext_counts": {},
-            "issue_counts": {},
-            "tracks": [],
-        }
-    with _MANIFEST_LOCK:
-        return scan_library(music_dir, manifest_path)
-
+        return {"music_dir": str(music_dir), "scanned_at": None, "total_tracks": 0, "flagged_tracks": 0, "ext_counts": {}, "issue_counts": {}, "tracks": [],}
+    with _MANIFEST_LOCK: return scan_library(music_dir, manifest_path)
 
 def _to_safe_candidate(cid: str, engine: str, song: dict[str, Any], score: float) -> dict[str, Any]:
     info = song.get("inspect") if isinstance(song.get("inspect"), dict) else {}
     ext = song.get("ext") or info.get("format") or ""
-    if ext and not str(ext).startswith("."):
-        ext = f".{str(ext).lower()}"
+    if ext and not str(ext).startswith("."): ext = f".{str(ext).lower()}"
     quality_tier = int(song.get("quality_tier") or 0)
-    if not quality_tier and str(ext).lower() in {".flac", ".wav", ".alac", ".ape", ".dsf"}:
-        quality_tier = 3
-    elif not quality_tier and str(ext).lower() in {".ogg", ".m4a", ".aac", ".opus"}:
-        quality_tier = 2
-
+    if not quality_tier and str(ext).lower() in {".flac", ".wav", ".alac", ".ape", ".dsf"}: quality_tier = 3
+    elif not quality_tier and str(ext).lower() in {".ogg", ".m4a", ".aac", ".opus"}: quality_tier = 2
     bitrate_raw = song.get("bitrate_kbps") or song.get("bitrate") or info.get("bitrate") or 0
     try:
         bitrate_kbps = float(bitrate_raw) if bitrate_raw not in (None, "") else 0.0
-    except (TypeError, ValueError):
-        bitrate_kbps = 0.0
-
+    except (TypeError, ValueError): bitrate_kbps = 0.0
     size_raw = song.get("size_mb") or 0
     try:
         size_mb = float(size_raw) if size_raw not in (None, "") else 0.0
-    except (TypeError, ValueError):
-        size_mb = 0.0
-
+    except (TypeError, ValueError): size_mb = 0.0
     duration_raw = song.get("duration") or 0
     try:
         duration = float(duration_raw) if duration_raw not in (None, "") else 0.0
-    except (TypeError, ValueError):
-        duration = 0.0
-
+    except (TypeError, ValueError): duration = 0.0
     return {
         "candidate_id": cid,
         "engine": engine,
@@ -288,7 +314,6 @@ def _to_safe_candidate(cid: str, engine: str, song: dict[str, Any], score: float
         "match_score": round(float(score), 2),
     }
 
-
 def _recompute_manifest_counts(manifest: dict[str, Any]) -> None:
     tracks = manifest.get("tracks") or []
     ext_counts: dict[str, int] = {}
@@ -296,18 +321,15 @@ def _recompute_manifest_counts(manifest: dict[str, Any]) -> None:
     flagged = 0
     for item in tracks:
         ext = str(item.get("ext") or "").lower()
-        if ext:
-            ext_counts[ext] = ext_counts.get(ext, 0) + 1
+        if ext: ext_counts[ext] = ext_counts.get(ext, 0) + 1
         issues = item.get("issues") or []
         if issues:
             flagged += 1
-            for iss in issues:
-                issue_counts[iss] = issue_counts.get(iss, 0) + 1
+            for iss in issues: issue_counts[iss] = issue_counts.get(iss, 0) + 1
     manifest["total_tracks"] = len(tracks)
     manifest["flagged_tracks"] = flagged
     manifest["ext_counts"] = ext_counts
     manifest["issue_counts"] = issue_counts
-
 
 class _WebAppState:
     def __init__(
@@ -327,34 +349,19 @@ class _WebAppState:
         self._sse_lock = threading.Lock()
         self._sse_queues: list[queue.Queue[str]] = []
         self.menubar: Any = None
-
-        self.library = LibraryIndex(
-            music_dir=music_dir,
-            db_path=library_db_path,
-            manifest_path=manifest_path,
-        )
+        self.library = LibraryIndex(music_dir=music_dir, db_path=library_db_path, manifest_path=manifest_path,)
         self.analytics = AnalyticsStore(db_path=analytics_db_path)
         self.source_health = SourceHealthTracker()
         self.player = AudioPlayer(music_dir=music_dir)
         self.playlists = PlaylistStore(music_dir=music_dir)
-        self.downloads = DownloadQueueManager(
-            music_dir=music_dir,
-            db_path=download_db_path,
-            on_complete=self._on_download_complete,
-        )
+        self.downloads = DownloadQueueManager(music_dir=music_dir, db_path=download_db_path, on_complete=self._on_download_complete,)
         self._last_recent_file: str | None = None
         self._active_play_file: str | None = None
         self._active_play_meta: dict[str, Any] = {}
         self._active_play_started: float = 0.0
         self._active_play_dur: float = 0.0
         self._quality_lock = threading.Lock()
-        self._quality_batch: dict[str, Any] = {
-            "running": False,
-            "done": 0,
-            "total": 0,
-            "current": "",
-            "error": None,
-        }
+        self._quality_batch: dict[str, Any] = {"running": False, "done": 0, "total": 0, "current": "", "error": None,}
         self.player.add_listener(self._on_player_event)
         self.media_controller: MacOSMediaController | None = None
         if enable_media_controller:
@@ -368,32 +375,22 @@ class _WebAppState:
             for q in self._sse_queues:
                 try:
                     q.put_nowait(msg)
-                except queue.Full:
-                    dead.append(q)
+                except queue.Full: dead.append(q)
             for q in dead:
                 try:
                     self._sse_queues.remove(q)
-                except ValueError:
-                    pass
+                except ValueError: pass
 
     def _flush_active_play(self) -> None:
-        if not self._active_play_file or self._active_play_started <= 0:
-            return
+        if not self._active_play_file or self._active_play_started <= 0: return
         listened = max(0.0, time.time() - self._active_play_started)
         if listened >= 5.0:
             dur = max(0.0, self._active_play_dur)
             completed = (dur > 0 and listened >= max(30.0, dur * 0.75)) or listened >= 180.0
             skipped = (not completed) and (listened < min(20.0, dur * 0.25 if dur > 0 else 20.0))
             try:
-                self.analytics.record_play(
-                    self._active_play_file,
-                    meta=self._active_play_meta,
-                    listened_sec=round(listened, 1),
-                    completed=completed,
-                    skipped=skipped,
-                )
-            except Exception:
-                pass
+                self.analytics.record_play(self._active_play_file, meta=self._active_play_meta, listened_sec=round(listened, 1), completed=completed, skipped=skipped,)
+            except Exception: pass
         self._active_play_file = None
         self._active_play_meta = {}
         self._active_play_started = 0.0
@@ -413,41 +410,34 @@ class _WebAppState:
                 self._last_recent_file = str(cur)
                 try:
                     self.playlists.record_recent(str(cur))
-                except Exception:
-                    pass
+                except Exception: pass
         elif event_type == "playback_ready":
-            if cur == self._active_play_file:
-                self._active_play_dur = float(snapshot.get("duration") or self._active_play_dur)
-        elif event_type == "state_changed" and status == "stopped":
-            self._flush_active_play()
+            if cur == self._active_play_file: self._active_play_dur = float(snapshot.get("duration") or self._active_play_dur)
+        elif event_type == "state_changed" and status == "stopped": self._flush_active_play()
         self._broadcast_sse(event_type, snapshot)
 
     def _on_download_complete(self, saved_path: Path, play_after: bool) -> tuple[str, bool, str]:
         summary = ""
         try:
-            pp = postprocess_track(saved_path, library=self.library)
+            pp = postprocess_track(saved_path, library=self.library, check_quality=False)
             summary = str(pp.get("summary") or "")
         except Exception:
             try:
                 self.library.upsert_track(saved_path)
-            except Exception:
-                pass
+            except Exception: pass
         try:
             _upsert_manifest_track(self, saved_path)
-        except Exception:
-            pass
+        except Exception: pass
         try:
             rel = str(saved_path.resolve().relative_to(self.music_dir.resolve()))
-        except ValueError:
-            rel = saved_path.name
+        except ValueError: rel = saved_path.name
         self._broadcast_sse("downloads_changed", {"ts": time.time(), "file": rel})
         played = False
         if play_after:
             self.player.play(rel)
             try:
                 self.playlists.record_recent(rel)
-            except Exception:
-                pass
+            except Exception: pass
             played = True
         return rel, played, summary
 
@@ -457,32 +447,45 @@ class _WebAppState:
         if self.menubar is not None:
             try:
                 self.menubar.shutdown()
-            except Exception:
-                pass
+            except Exception: pass
         if self.media_controller is not None:
             try:
                 self.media_controller.shutdown()
-            except Exception:
-                pass
+            except Exception: pass
         try:
             self.downloads.shutdown()
-        except Exception:
-            pass
+        except Exception: pass
         try:
             self.analytics.close()
-        except Exception:
-            pass
+        except Exception: pass
         try:
             self.library.close()
-        except Exception:
-            pass
+        except Exception: pass
         self.player.shutdown()
-
 
 def _enrich_tracks(files: list[str], state: _WebAppState) -> list[dict[str, Any]]:
     by_file = state.library.get_tracks_map(files)
     result: list[dict[str, Any]] = []
     for rel in files:
+        raw_p = Path(rel)
+        if raw_p.is_absolute():
+            if raw_p.exists() and raw_p.is_file(): result.append(_read_external_track_meta(raw_p.resolve()))
+            else:
+                result.append(
+                    {
+                        "file": rel,
+                        "ext": raw_p.suffix.lower(),
+                        "title": raw_p.stem,
+                        "artist": "",
+                        "album": "",
+                        "sample_rate": 0,
+                        "bits_per_sample": 0,
+                        "bitrate": 0,
+                        "duration": 0,
+                        "issues": [],
+                    }
+                )
+            continue
         meta = by_file.get(rel) or by_file.get(rel.rsplit("/", 1)[-1])
         if meta:
             item = dict(meta)
@@ -490,58 +493,52 @@ def _enrich_tracks(files: list[str], state: _WebAppState) -> list[dict[str, Any]
             result.append(item)
         else:
             p = state.music_dir / rel
-            result.append(
-                {
-                    "file": rel,
-                    "ext": p.suffix.lower(),
-                    "title": p.stem,
-                    "artist": "",
-                    "album": "",
-                    "sample_rate": 0,
-                    "bits_per_sample": 0,
-                    "bitrate": 0,
-                    "duration": 0,
-                    "issues": [],
-                }
-            )
+            if p.exists() and p.is_file():
+                ext_meta = _read_external_track_meta(p.resolve())
+                ext_meta["file"] = rel
+                result.append(ext_meta)
+            else:
+                result.append(
+                    {
+                        "file": rel,
+                        "ext": p.suffix.lower(),
+                        "title": p.stem,
+                        "artist": "",
+                        "album": "",
+                        "sample_rate": 0,
+                        "bits_per_sample": 0,
+                        "bitrate": 0,
+                        "duration": 0,
+                        "issues": [],
+                    }
+                )
     return result
 
-
-def _upsert_manifest_track(
-    state: _WebAppState,
-    resolved: Path,
-    file_key: str | None = None,
-) -> dict[str, Any]:
+def _upsert_manifest_track(state: _WebAppState, resolved: Path, file_key: str | None = None,) -> dict[str, Any]:
     updated_item = read_tags(resolved)
     rel_name = str(resolved.resolve().relative_to(state.music_dir.resolve()))
     updated_item["file"] = rel_name
     updated_item["issues"] = detect_issues(updated_item)
-
     manifest = _load_manifest(state.manifest_path)
     if manifest is not None and isinstance(manifest.get("tracks"), list):
         match_keys = {rel_name, resolved.name}
-        if file_key:
-            match_keys.add(file_key)
+        if file_key: match_keys.add(file_key)
         replaced = False
         for idx, existing in enumerate(manifest["tracks"]):
             if existing.get("file") in match_keys:
                 manifest["tracks"][idx] = updated_item
                 replaced = True
                 break
-        if not replaced:
-            manifest["tracks"].append(updated_item)
+        if not replaced: manifest["tracks"].append(updated_item)
         _recompute_manifest_counts(manifest)
         _save_manifest(state.manifest_path, manifest)
-
     return updated_item
-
 
 def _make_handler(state: _WebAppState) -> type[BaseHTTPRequestHandler]:
     class MusicDLWebHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
-            # Keep terminal output quiet and readable
             return
 
         def _send_json(self, payload: Any, status: int = HTTPStatus.OK) -> None:
@@ -553,16 +550,9 @@ def _make_handler(state: _WebAppState) -> type[BaseHTTPRequestHandler]:
                 self.send_header("Cache-Control", "no-store")
                 self.end_headers()
                 self.wfile.write(raw)
-            except (BrokenPipeError, ConnectionResetError):
-                return
+            except (BrokenPipeError, ConnectionResetError): return
 
-        def _send_bytes(
-            self,
-            raw: bytes,
-            content_type: str,
-            status: int = HTTPStatus.OK,
-            cache_control: str = "no-store",
-        ) -> None:
+        def _send_bytes(self, raw: bytes, content_type: str, status: int = HTTPStatus.OK, cache_control: str = "no-store",) -> None:
             try:
                 self.send_response(status)
                 self.send_header("Content-Type", content_type)
@@ -570,8 +560,7 @@ def _make_handler(state: _WebAppState) -> type[BaseHTTPRequestHandler]:
                 self.send_header("Cache-Control", cache_control)
                 self.end_headers()
                 self.wfile.write(raw)
-            except (BrokenPipeError, ConnectionResetError):
-                return
+            except (BrokenPipeError, ConnectionResetError): return
 
         def _send_audio_file(self, resolved: Path) -> None:
             ext = resolved.suffix.lower()
@@ -581,7 +570,6 @@ def _make_handler(state: _WebAppState) -> type[BaseHTTPRequestHandler]:
             start = 0
             end = file_size - 1
             status = HTTPStatus.OK
-
             if range_header and file_size > 0:
                 m = re.match(r"bytes=(\d*)-(\d*)", range_header.strip())
                 if m:
@@ -599,7 +587,6 @@ def _make_handler(state: _WebAppState) -> type[BaseHTTPRequestHandler]:
                         self.end_headers()
                         return
                     status = HTTPStatus.PARTIAL_CONTENT
-
             content_length = (end - start + 1) if file_size > 0 else 0
             try:
                 self.send_response(status)
@@ -607,22 +594,18 @@ def _make_handler(state: _WebAppState) -> type[BaseHTTPRequestHandler]:
                 self.send_header("Accept-Ranges", "bytes")
                 self.send_header("Content-Length", str(content_length))
                 self.send_header("Cache-Control", "no-store")
-                if status == HTTPStatus.PARTIAL_CONTENT:
-                    self.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
+                if status == HTTPStatus.PARTIAL_CONTENT: self.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
                 self.end_headers()
-                if content_length == 0:
-                    return
+                if content_length == 0: return
                 with resolved.open("rb") as f:
                     f.seek(start)
                     remaining = content_length
                     while remaining > 0:
                         chunk = f.read(min(65536, remaining))
-                        if not chunk:
-                            break
+                        if not chunk: break
                         self.wfile.write(chunk)
                         remaining -= len(chunk)
-            except (BrokenPipeError, ConnectionResetError):
-                return
+            except (BrokenPipeError, ConnectionResetError): return
 
         def _send_wav_stream(self, resolved: Path, target_rate: int | None, start_sec: float) -> None:
             try:
@@ -632,18 +615,13 @@ def _make_handler(state: _WebAppState) -> type[BaseHTTPRequestHandler]:
                 self.send_header("Connection", "close")
                 self.end_headers()
                 for chunk in transcode_wav_stream(resolved, target_rate=target_rate, start_sec=start_sec):
-                    if chunk:
-                        self.wfile.write(chunk)
+                    if chunk: self.wfile.write(chunk)
                 self.wfile.flush()
-            except (BrokenPipeError, ConnectionResetError):
-                return
-            except Exception:
-                return
+            except (BrokenPipeError, ConnectionResetError): return
+            except Exception: return
 
         def _send_html(self, path: Path) -> None:
-            if not path.exists():
-                self._send_json({"error": "UI 模板文件不存在"}, status=HTTPStatus.NOT_FOUND)
-                return
+            if not path.exists(): return self._send_json({"error": "UI 模板文件不存在"}, status=HTTPStatus.NOT_FOUND)
             raw = path.read_bytes()
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -656,28 +634,22 @@ def _make_handler(state: _WebAppState) -> type[BaseHTTPRequestHandler]:
             length_str = self.headers.get("Content-Length", "0")
             try:
                 length = int(length_str)
-            except ValueError:
-                raise ValueError("无效的 Content-Length")
-            if length > 2 * 1024 * 1024:
-                raise ValueError("请求体过大")
+            except ValueError: raise ValueError("无效的 Content-Length")
+            if length > 2 * 1024 * 1024: raise ValueError("请求体过大")
             raw = self.rfile.read(length) if length > 0 else b"{}"
-            if not raw:
-                return {}
+            if not raw: return {}
             data = json.loads(raw.decode("utf-8"))
-            if not isinstance(data, dict):
-                raise ValueError("请求体必须为 JSON 对象")
+            if not isinstance(data, dict): raise ValueError("请求体必须为 JSON 对象")
             return data
 
         def do_GET(self) -> None:  # noqa: N802
             parsed = urlparse(self.path)
             path = parsed.path
             qs = parse_qs(parsed.query)
-
             try:
                 if path == "/" or path == "/index.html":
                     self._send_html(UI_HTML_PATH)
                     return
-
                 if path == "/remote":
                     raw = _REMOTE_HTML.encode("utf-8")
                     self.send_response(HTTPStatus.OK)
@@ -687,7 +659,6 @@ def _make_handler(state: _WebAppState) -> type[BaseHTTPRequestHandler]:
                     self.end_headers()
                     self.wfile.write(raw)
                     return
-
                 if path == "/api/events":
                     self.send_response(HTTPStatus.OK)
                     self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -695,8 +666,7 @@ def _make_handler(state: _WebAppState) -> type[BaseHTTPRequestHandler]:
                     self.send_header("Connection", "keep-alive")
                     self.end_headers()
                     sub_q: queue.Queue[str] = queue.Queue(maxsize=32)
-                    with state._sse_lock:
-                        state._sse_queues.append(sub_q)
+                    with state._sse_lock: state._sse_queues.append(sub_q)
                     try:
                         init_msg = json.dumps({"event": "state", "state": state.player.get_state()}, ensure_ascii=False)
                         self.wfile.write(f"data: {init_msg}\n\n".encode("utf-8"))
@@ -712,62 +682,41 @@ def _make_handler(state: _WebAppState) -> type[BaseHTTPRequestHandler]:
                                     self.wfile.write(b": ping\n\n")
                                     self.wfile.flush()
                                     last_ping = time.monotonic()
-                    except (BrokenPipeError, ConnectionResetError, OSError):
-                        pass
+                    except (BrokenPipeError, ConnectionResetError, OSError): pass
                     finally:
                         with state._sse_lock:
                             try:
                                 state._sse_queues.remove(sub_q)
-                            except ValueError:
-                                pass
+                            except ValueError: pass
                     return
-
                 if path == "/api/analytics/report":
                     try:
                         days = max(1, min(3650, int(qs.get("days", ["365"])[0] or 365)))
-                    except ValueError:
-                        days = 365
-                    self._send_json(state.analytics.get_report(days=days))
-                    return
-
+                    except ValueError: days = 365
+                    return self._send_json(state.analytics.get_report(days=days))
                 if path == "/api/discover/daily":
                     try:
                         limit = max(1, min(100, int(qs.get("limit", ["20"])[0] or 20)))
-                    except ValueError:
-                        limit = 20
+                    except ValueError: limit = 20
                     tracks = state.analytics.get_daily_recommendations(state.library, limit=limit)
-                    self._send_json({"tracks": tracks})
-                    return
-
+                    return self._send_json({"tracks": tracks})
                 if path == "/api/discover/radio":
                     seed = (qs.get("seed", [""])[0] or "").strip() or None
                     try:
                         limit = max(1, min(100, int(qs.get("limit", ["25"])[0] or 25)))
-                    except ValueError:
-                        limit = 25
+                    except ValueError: limit = 25
                     tracks = state.analytics.get_personal_radio(state.library, seed_file=seed, limit=limit)
-                    self._send_json({"tracks": tracks})
-                    return
-
+                    return self._send_json({"tracks": tracks})
                 if path == "/api/remote/info":
                     lan_ip = _detect_lan_ip()
-                    self._send_json(
-                        {
-                            "lan_ip": lan_ip,
-                            "port": state.server_port,
-                            "url": f"http://{lan_ip}:{state.server_port}/remote",
-                            "pin": state.remote_pin,
-                        }
-                    )
+                    self._send_json({"lan_ip": lan_ip, "port": state.server_port, "url": f"http://{lan_ip}:{state.server_port}/remote", "pin": state.remote_pin,})
                     return
-
                 if path == "/api/status":
                     manifest = _load_manifest(state.manifest_path)
                     go_healthy = False
                     try:
                         go_healthy = MusicDLClient(timeout=1.5).health()
-                    except Exception:
-                        go_healthy = False
+                    except Exception: go_healthy = False
                     lib_status = state.library.get_status()
                     self._send_json(
                         {
@@ -783,7 +732,6 @@ def _make_handler(state: _WebAppState) -> type[BaseHTTPRequestHandler]:
                         }
                     )
                     return
-
                 if path == "/api/library":
                     q = (qs.get("q", [""])[0] or "").strip()
                     issue_only_raw = (qs.get("issue_only", ["0"])[0] or "0").lower()
@@ -795,23 +743,17 @@ def _make_handler(state: _WebAppState) -> type[BaseHTTPRequestHandler]:
                     verdict_filter = (qs.get("verdict", [""])[0] or "").strip()
                     try:
                         min_sr = max(int(qs.get("min_sr", ["0"])[0]), 0)
-                    except ValueError:
-                        min_sr = 0
+                    except ValueError: min_sr = 0
                     rescan_raw = (qs.get("rescan", ["0"])[0] or "0").lower()
                     force_rescan = rescan_raw in ("1", "true", "yes")
-
                     try:
                         limit = min(max(int(qs.get("limit", ["100"])[0]), 1), 2000)
-                    except ValueError:
-                        limit = 100
+                    except ValueError: limit = 100
                     try:
                         offset = max(int(qs.get("offset", ["0"])[0]), 0)
-                    except ValueError:
-                        offset = 0
-
+                    except ValueError: offset = 0
                     if force_rescan or not state.library.get_status()["has_data"]:
-                        if state.music_dir.exists():
-                            state.library.sync(force_full=force_rescan)
+                        if state.music_dir.exists(): state.library.sync(force_full=force_rescan)
                     payload = state.library.query_tracks(
                         q=q,
                         issue_only=issue_only,
@@ -824,187 +766,98 @@ def _make_handler(state: _WebAppState) -> type[BaseHTTPRequestHandler]:
                         limit=limit,
                         offset=offset,
                     )
-                    self._send_json(payload)
-                    return
-
+                    return self._send_json(payload)
                 if path == "/api/library/facets":
-                    if not state.library.get_status()["has_data"] and state.music_dir.exists():
-                        state.library.sync(force_full=False)
-                    self._send_json(state.library.list_facets())
-                    return
-
+                    if not state.library.get_status()["has_data"] and state.music_dir.exists(): state.library.sync(force_full=False)
+                    return self._send_json(state.library.list_facets())
                 if path == "/api/library/duplicates":
-                    if not state.library.get_status()["has_data"] and state.music_dir.exists():
-                        state.library.sync(force_full=False)
-                    self._send_json(state.library.find_duplicates())
-                    return
-
+                    if not state.library.get_status()["has_data"] and state.music_dir.exists(): state.library.sync(force_full=False)
+                    return self._send_json(state.library.find_duplicates())
                 if path == "/api/tags/backups":
                     try:
                         limit = min(max(int(qs.get("limit", ["50"])[0]), 1), 200)
-                    except ValueError:
-                        limit = 50
-                    self._send_json({"backups": list_tag_backups(limit=limit)})
-                    return
-
-                if path == "/api/sources/health":
-                    self._send_json({"sources": state.source_health.summary()})
-                    return
-
+                    except ValueError: limit = 50
+                    return self._send_json({"backups": list_tag_backups(limit=limit)})
+                if path == "/api/sources/health": return self._send_json({"sources": state.source_health.summary()})
+                if path == "/api/ui/state": return self._send_json(_load_ui_state())
                 if path == "/api/library/albums":
                     q = (qs.get("q", [""])[0] or "").strip()
                     sort_by = (qs.get("sort", ["name"])[0] or "name").strip()
                     albums = state.library.list_albums(q=q, sort=sort_by)
-                    self._send_json({"albums": albums, "total": len(albums)})
-                    return
-
+                    return self._send_json({"albums": albums, "total": len(albums)})
                 if path == "/api/library/album":
                     album_name = (qs.get("name", [""])[0] or "").strip()
                     artist_name = (qs.get("artist", [""])[0] or "").strip() or None
                     tracks = state.library.get_album_tracks(album_name, artist=artist_name)
-                    self._send_json({"album": album_name, "artist": artist_name, "tracks": tracks})
-                    return
-
+                    return self._send_json({"album": album_name, "artist": artist_name, "tracks": tracks})
                 if path == "/api/library/artists":
                     q = (qs.get("q", [""])[0] or "").strip()
                     artists = state.library.list_artists(q=q)
-                    self._send_json({"artists": artists, "total": len(artists)})
-                    return
-
+                    return self._send_json({"artists": artists, "total": len(artists)})
                 if path == "/api/library/artist":
                     artist_name = (qs.get("name", [""])[0] or "").strip()
                     detail = state.library.get_artist_detail(artist_name)
-                    self._send_json(detail)
-                    return
-
+                    return self._send_json(detail)
                 if path == "/api/download/status":
                     job_id = (qs.get("job_id", [""])[0] or "").strip()
                     job = state.downloads.get_job(job_id)
-                    if job is None:
-                        self._send_json({"error": "下载任务不存在或已过期"}, status=HTTPStatus.NOT_FOUND)
-                        return
-                    self._send_json(job)
-                    return
-
+                    if job is None: return self._send_json({"error": "下载任务不存在或已过期"}, status=HTTPStatus.NOT_FOUND)
+                    return self._send_json(job)
                 if path == "/api/downloads":
                     try:
                         limit = min(max(int(qs.get("limit", ["100"])[0] or 100), 1), 500)
-                    except (TypeError, ValueError):
-                        limit = 100
-                    self._send_json(
-                        {
-                            "jobs": state.downloads.list_jobs(limit=limit),
-                            "counts": state.downloads.counts(),
-                        }
-                    )
-                    return
-
-                if path == "/api/player/state":
-                    self._send_json(state.player.get_state())
-                    return
-
-                if path == "/api/player/eq-presets":
-                    self._send_json({"bands": list(EQ_BANDS), "presets": EQ_PRESETS})
-                    return
-
-                if path == "/api/playlists/smart":
-                    self._send_json({"playlists": state.library.list_smart_playlists()})
-                    return
-
+                    except (TypeError, ValueError): limit = 100
+                    return self._send_json({"jobs": state.downloads.list_jobs(limit=limit), "counts": state.downloads.counts(),})
+                if path == "/api/player/state": return self._send_json(state.player.get_state())
+                if path == "/api/player/saved": return self._send_json(state.player.load_playback_state() or {})
+                if path == "/api/player/eq-presets": return self._send_json({"bands": list(EQ_BANDS), "presets": EQ_PRESETS})
+                if path == "/api/playlists/smart": return self._send_json({"playlists": state.library.list_smart_playlists()})
                 if path == "/api/playlists/smart/get":
                     sid = (qs.get("id", [""])[0] or "").strip()
                     tracks = state.library.get_smart_playlist_tracks(sid)
                     defs = {d[0]: (d[1], d[2]) for d in state.library._smart_playlist_defs()}
-                    if sid not in defs:
-                        self._send_json({"error": "智能歌单不存在"}, status=HTTPStatus.NOT_FOUND)
-                        return
+                    if sid not in defs: return self._send_json({"error": "智能歌单不存在"}, status=HTTPStatus.NOT_FOUND)
                     name, desc = defs[sid]
-                    self._send_json(
-                        {
-                            "id": sid,
-                            "name": name,
-                            "description": desc,
-                            "track_count": len(tracks),
-                            "tracks": tracks,
-                        }
-                    )
-                    return
-
+                    return self._send_json({"id": sid, "name": name, "description": desc, "track_count": len(tracks), "tracks": tracks,})
                 if path == "/api/quality/summary":
                     summary = state.library.get_quality_summary()
-                    with state._quality_lock:
-                        summary["batch"] = dict(state._quality_batch)
-                    self._send_json(summary)
-                    return
-
+                    with state._quality_lock: summary["batch"] = dict(state._quality_batch)
+                    return self._send_json(summary)
                 if path == "/api/quality/batch/status":
-                    with state._quality_lock:
-                        self._send_json(dict(state._quality_batch))
+                    with state._quality_lock: self._send_json(dict(state._quality_batch))
                     return
-
                 if path == "/api/player/devices":
                     devices = list_output_devices()
-                    self._send_json({"devices": devices})
-                    return
-
-                if path == "/api/playlists":
-                    self._send_json({"playlists": state.playlists.list_playlists()})
-                    return
-
+                    return self._send_json({"devices": devices})
+                if path == "/api/playlists": return self._send_json({"playlists": state.playlists.list_playlists()})
                 if path == "/api/playlists/get":
                     pid = (qs.get("id", [""])[0] or "").strip()
                     pl = state.playlists.get_playlist(pid)
-                    if pl is None:
-                        self._send_json({"error": "歌单不存在"}, status=HTTPStatus.NOT_FOUND)
-                        return
+                    if pl is None: return self._send_json({"error": "歌单不存在"}, status=HTTPStatus.NOT_FOUND)
                     tracks = _enrich_tracks(pl["tracks"], state)
-                    self._send_json(
-                        {
-                            "id": pl["id"],
-                            "name": pl["name"],
-                            "source": pl["source"],
-                            "updated_at": pl["updated_at"],
-                            "track_count": len(tracks),
-                            "tracks": tracks,
-                        }
-                    )
+                    self._send_json({"id": pl["id"], "name": pl["name"], "source": pl["source"], "updated_at": pl["updated_at"], "track_count": len(tracks), "tracks": tracks,})
                     return
-
                 if path == "/api/cover":
                     file_key = (qs.get("file", [""])[0] or "").strip()
                     resolved = _resolve_in_music_dir(file_key, state.music_dir)
                     cover = extract_cover(resolved)
-                    if cover is None:
-                        self._send_json({"error": "无封面"}, status=HTTPStatus.NOT_FOUND)
-                        return
+                    if cover is None: return self._send_json({"error": "无封面"}, status=HTTPStatus.NOT_FOUND)
                     data, mime = cover
                     self._send_bytes(data, mime, cache_control="public, max-age=3600")
                     return
-
                 if path == "/api/lyrics":
                     file_key = (qs.get("file", [""])[0] or "").strip()
                     fetch_raw = (qs.get("fetch", ["1"])[0] or "1").lower()
                     force_raw = (qs.get("force", ["0"])[0] or "0").lower()
                     resolved = _resolve_in_music_dir(file_key, state.music_dir)
-                    res = fetch_track_lyrics(
-                        resolved,
-                        fetch_online=fetch_raw in ("1", "true", "yes"),
-                        force=force_raw in ("1", "true", "yes"),
-                        save_lrc=True,
-                    )
-                    self._send_json(res)
-                    return
-
+                    res = fetch_track_lyrics(resolved, fetch_online=fetch_raw in ("1", "true", "yes"), force=force_raw in ("1", "true", "yes"), save_lrc=True,)
+                    return self._send_json(res)
                 if path == "/api/favorites":
                     files = state.playlists.list_favorites()
-                    self._send_json({"files": files, "tracks": _enrich_tracks(files, state)})
-                    return
-
+                    return self._send_json({"files": files, "tracks": _enrich_tracks(files, state)})
                 if path == "/api/recent":
                     files = state.playlists.list_recent()
-                    self._send_json({"files": files, "tracks": _enrich_tracks(files, state)})
-                    return
-
+                    return self._send_json({"files": files, "tracks": _enrich_tracks(files, state)})
                 if path == "/api/audio":
                     file_key = (qs.get("file", [""])[0] or "").strip()
                     resolved = _resolve_in_music_dir(file_key, state.music_dir)
@@ -1014,58 +867,36 @@ def _make_handler(state: _WebAppState) -> type[BaseHTTPRequestHandler]:
                     start_raw = (qs.get("start", ["0"])[0] or "0").strip()
                     try:
                         start_sec = max(0.0, float(start_raw))
-                    except ValueError:
-                        start_sec = 0.0
+                    except ValueError: start_sec = 0.0
                     target_rate: int | None = None
                     if rate_raw:
                         try:
                             target_rate = int(rate_raw)
-                        except ValueError:
-                            target_rate = None
-
-                    if resolved.suffix.lower() == ".dsf" or want_resample:
-                        self._send_wav_stream(resolved, target_rate=target_rate, start_sec=start_sec)
-                    else:
-                        self._send_audio_file(resolved)
+                        except ValueError: target_rate = None
+                    if resolved.suffix.lower() == ".dsf" or want_resample: self._send_wav_stream(resolved, target_rate=target_rate, start_sec=start_sec)
+                    else: self._send_audio_file(resolved)
                     return
-
                 self._send_json({"error": "Not found"}, status=HTTPStatus.NOT_FOUND)
-            except Exception as exc:
-                self._send_json({"error": str(exc)}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
+            except Exception as exc: self._send_json({"error": str(exc)}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
 
         def do_POST(self) -> None:  # noqa: N802
             parsed = urlparse(self.path)
             path = parsed.path
-
             try:
                 body = self._read_json_body()
-            except ValueError as exc:
-                self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
-                return
-            except json.JSONDecodeError:
-                self._send_json({"error": "无效的 JSON"}, status=HTTPStatus.BAD_REQUEST)
-                return
-
+            except ValueError as exc: return self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+            except json.JSONDecodeError: return self._send_json({"error": "无效的 JSON"}, status=HTTPStatus.BAD_REQUEST)
             try:
                 if path == "/api/search":
                     query = str(body.get("query") or "").strip()
-                    if not query:
-                        self._send_json({"error": "请输入搜索关键词"}, status=HTTPStatus.BAD_REQUEST)
-                        return
+                    if not query: return self._send_json({"error": "请输入搜索关键词"}, status=HTTPStatus.BAD_REQUEST)
                     engine = str(body.get("engine") or "pymusicdl").strip().lower()
-                    if engine not in ("pymusicdl", "go"):
-                        engine = "pymusicdl"
+                    if engine not in ("pymusicdl", "go"): engine = "pymusicdl"
                     raw_sources = body.get("sources")
-                    sources = (
-                        [str(s).strip() for s in raw_sources if str(s).strip()]
-                        if isinstance(raw_sources, list) and raw_sources
-                        else None
-                    )
+                    sources = ([str(s).strip() for s in raw_sources if str(s).strip()] if isinstance(raw_sources, list) and raw_sources else None)
                     try:
                         limit = min(max(int(body.get("limit") or 15), 1), 50)
-                    except (TypeError, ValueError):
-                        limit = 15
-
+                    except (TypeError, ValueError): limit = 15
                     scored: list[tuple[int, float, dict[str, Any]]] = []
                     t_search0 = time.monotonic()
                     if engine == "pymusicdl":
@@ -1082,70 +913,41 @@ def _make_handler(state: _WebAppState) -> type[BaseHTTPRequestHandler]:
                         for song in results:
                             score = float(go_client.score_match(song, query))
                             scored.append((0, score, song))
-
                     search_lat_ms = (time.monotonic() - t_search0) * 1000.0
                     per_src_lossless: dict[str, bool] = {}
                     for _t, _s, song in scored:
                         s_name = str(song.get("source") or "").strip().lower()
-                        if not s_name:
-                            continue
+                        if not s_name: continue
                         ext_s = str(song.get("ext") or "").lower()
-                        if ext_s and not ext_s.startswith("."):
-                            ext_s = "." + ext_s
+                        if ext_s and not ext_s.startswith("."): ext_s = "." + ext_s
                         qual_s = str(song.get("quality") or "").lower()
                         is_ll = ext_s in _SH_LOSSLESS_EXTS or "flac" in qual_s or "lossless" in qual_s or "sq" in qual_s
                         per_src_lossless[s_name] = per_src_lossless.get(s_name, False) or is_ll
-                    for s_name, has_ll in per_src_lossless.items():
-                        state.source_health.record(s_name, ok=True, latency_ms=search_lat_ms, lossless=has_ll)
+                    for s_name, has_ll in per_src_lossless.items(): state.source_health.record(s_name, ok=True, latency_ms=search_lat_ms, lossless=has_ll)
                     if sources:
                         for s_raw in sources:
                             s_norm = str(s_raw or "").strip().lower()
-                            if s_norm and s_norm not in per_src_lossless:
-                                state.source_health.record(s_norm, ok=False, latency_ms=search_lat_ms, error="no_results")
-
+                            if s_norm and s_norm not in per_src_lossless: state.source_health.record(s_norm, ok=False, latency_ms=search_lat_ms, error="no_results")
                     scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
                     candidates = []
                     for _tier, score, song in scored[:limit]:
                         cid = _cache_put({"engine": engine, "song": song})
                         candidates.append(_to_safe_candidate(cid, engine, song, score))
-
-                    self._send_json(
-                        {
-                            "query": query,
-                            "engine": engine,
-                            "count": len(candidates),
-                            "candidates": candidates,
-                        }
-                    )
-                    return
-
+                    return self._send_json({"query": query, "engine": engine, "count": len(candidates), "candidates": candidates,})
                 if path == "/api/download":
                     cid = str(body.get("candidate_id") or "").strip()
                     cached = _cache_get(cid)
-                    if not cached:
-                        self._send_json(
-                            {"error": "候选结果已过期，请重新搜索"},
-                            status=HTTPStatus.NOT_FOUND,
-                        )
-                        return
-                    if not state.music_dir.exists():
-                        self._send_json(
-                            {"error": f"音乐目录未挂载或不存在: {state.music_dir}"},
-                            status=HTTPStatus.BAD_REQUEST,
-                        )
-                        return
-
+                    if not cached: return self._send_json({"error": "候选结果已过期，请重新搜索"}, status=HTTPStatus.NOT_FOUND,)
+                    if not state.music_dir.exists(): return self._send_json({"error": f"音乐目录未挂载或不存在: {state.music_dir}"}, status=HTTPStatus.BAD_REQUEST,)
                     song = cached["song"]
                     engine = cached["engine"]
                     custom_filename = body.get("filename")
-                    if custom_filename and isinstance(custom_filename, str):
-                        filename = _sanitize_filename(custom_filename.strip())
+                    if custom_filename and isinstance(custom_filename, str): filename = _sanitize_filename(custom_filename.strip())
                     else:
                         artist = str(song.get("artist") or "").strip()
                         name = str(song.get("name") or "").strip()
                         base_name = f"{artist} - {name}" if artist and name else (name or artist or "track")
                         filename = _sanitize_filename(base_name)
-
                     do_play = bool(body.get("play_after", False) or body.get("play_in_foobar", False))
                     meta = {
                         "title": str(song.get("name") or song.get("title") or "").strip(),
@@ -1154,71 +956,44 @@ def _make_handler(state: _WebAppState) -> type[BaseHTTPRequestHandler]:
                         "source": str(song.get("source") or "").strip(),
                         "quality_label": str(song.get("quality") or song.get("ext") or "").strip(),
                     }
-                    job = state.downloads.enqueue(
-                        candidate_id=cid,
-                        engine=engine,
-                        song=song,
-                        filename=filename,
-                        play_after=do_play,
-                        meta=meta,
-                    )
+                    job = state.downloads.enqueue(candidate_id=cid, engine=engine, song=song, filename=filename, play_after=do_play, meta=meta,)
                     state._broadcast_sse("downloads_changed", {"ts": time.time()})
-                    self._send_json({"ok": True, "job_id": job["job_id"], "job": job})
-                    return
-
+                    return self._send_json({"ok": True, "job_id": job["job_id"], "job": job})
                 if path == "/api/downloads/retry":
                     job_id = str(body.get("job_id") or "").strip()
-                    if not job_id:
-                        self._send_json({"error": "缺少 job_id"}, status=HTTPStatus.BAD_REQUEST)
-                        return
+                    if not job_id: return self._send_json({"error": "缺少 job_id"}, status=HTTPStatus.BAD_REQUEST)
                     try:
                         job = state.downloads.retry_job(job_id)
-                    except ValueError as exc:
-                        self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
-                        return
-                    if job is None:
-                        self._send_json({"error": "下载任务不存在"}, status=HTTPStatus.NOT_FOUND)
-                        return
+                    except ValueError as exc: return self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                    if job is None: return self._send_json({"error": "下载任务不存在"}, status=HTTPStatus.NOT_FOUND)
                     state._broadcast_sse("downloads_changed", {"ts": time.time()})
-                    self._send_json({"ok": True, "job": job})
-                    return
-
+                    return self._send_json({"ok": True, "job": job})
                 if path == "/api/downloads/cancel":
                     job_id = str(body.get("job_id") or "").strip()
-                    if not job_id:
-                        self._send_json({"error": "缺少 job_id"}, status=HTTPStatus.BAD_REQUEST)
-                        return
+                    if not job_id: return self._send_json({"error": "缺少 job_id"}, status=HTTPStatus.BAD_REQUEST)
                     job = state.downloads.cancel_job(job_id)
-                    if job is None:
-                        self._send_json({"error": "下载任务不存在"}, status=HTTPStatus.NOT_FOUND)
-                        return
+                    if job is None: return self._send_json({"error": "下载任务不存在"}, status=HTTPStatus.NOT_FOUND)
                     state._broadcast_sse("downloads_changed", {"ts": time.time()})
-                    self._send_json({"ok": True, "job": job})
-                    return
-
+                    return self._send_json({"ok": True, "job": job})
                 if path == "/api/downloads/clear":
                     deleted = state.downloads.clear_finished()
                     state._broadcast_sse("downloads_changed", {"ts": time.time()})
-                    self._send_json({"ok": True, "deleted": deleted, "counts": state.downloads.counts()})
-                    return
-
+                    return self._send_json({"ok": True, "deleted": deleted, "counts": state.downloads.counts()})
                 if path == "/api/play":
                     file_key = str(body.get("file") or "")
                     target = str(body.get("target") or "builtin").strip().lower()
                     resolved = _resolve_in_music_dir(file_key, state.music_dir)
                     if target == "foobar":
                         subprocess.run(["open", "-a", "foobar2000", str(resolved)], check=True)
-                        self._send_json({"ok": True, "file": resolved.name, "target": "foobar"})
-                        return
-                    rel = str(resolved.relative_to(state.music_dir.resolve()))
+                        return self._send_json({"ok": True, "file": resolved.name, "target": "foobar"})
+                    try:
+                        rel = str(resolved.relative_to(state.music_dir.resolve()))
+                    except ValueError: rel = str(resolved)
                     st = state.player.play(rel)
                     try:
                         state.playlists.record_recent(rel)
-                    except Exception:
-                        pass
-                    self._send_json({"ok": True, "file": resolved.name, "target": "builtin", "state": st})
-                    return
-
+                    except Exception: pass
+                    return self._send_json({"ok": True, "file": resolved.name, "target": "builtin", "state": st})
                 if path == "/api/player/play":
                     file_key = str(body.get("file") or "")
                     playlist_id = str(body.get("playlist_id") or "").strip()
@@ -1226,71 +1001,60 @@ def _make_handler(state: _WebAppState) -> type[BaseHTTPRequestHandler]:
                     queue_index = body.get("queue_index")
                     if playlist_id and not isinstance(queue_files, list):
                         pl = state.playlists.get_playlist(playlist_id)
-                        if pl is not None:
-                            queue_files = pl["tracks"]
-                    if not isinstance(queue_files, list):
-                        queue_files = None
+                        if pl is not None: queue_files = pl["tracks"]
+                    if not isinstance(queue_files, list): queue_files = None
                     if not file_key and queue_files:
                         idx = int(queue_index or 0)
                         idx = max(0, min(idx, len(queue_files) - 1))
                         file_key = str(queue_files[idx])
                         queue_index = idx
-                    st = state.player.play(
-                        file_key,
-                        queue_files=queue_files,
-                        queue_index=int(queue_index) if queue_index is not None else None,
-                    )
+                    st = state.player.play(file_key, queue_files=queue_files, queue_index=int(queue_index) if queue_index is not None else None,)
                     if st.get("current_file"):
                         try:
                             state.playlists.record_recent(str(st["current_file"]))
-                        except Exception:
-                            pass
-                    self._send_json({"ok": True, "state": st})
-                    return
-
+                        except Exception: pass
+                    return self._send_json({"ok": True, "state": st})
                 if path == "/api/player/pause":
                     paused = body.get("paused")
                     st = state.player.toggle_pause(paused if isinstance(paused, bool) else None)
-                    self._send_json({"ok": True, "state": st})
-                    return
-
+                    return self._send_json({"ok": True, "state": st})
                 if path == "/api/player/stop":
                     st = state.player.stop()
-                    self._send_json({"ok": True, "state": st})
-                    return
-
+                    return self._send_json({"ok": True, "state": st})
+                if path == "/api/app/show":
+                    if state.menubar is not None:
+                        try: state.menubar.show_window()
+                        except Exception: pass
+                    return self._send_json({"ok": True})
+                if path == "/api/ui/state":
+                    # 持久化界面状态（搜索词、候选结果等）到服务端文件，
+                    # 不依赖 WKWebView 的异步 localStorage 落盘
+                    try:
+                        UI_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+                        tmp = UI_STATE_PATH.with_suffix(".json.tmp")
+                        tmp.write_text(json.dumps(body, ensure_ascii=False), encoding="utf-8")
+                        os.replace(tmp, UI_STATE_PATH)
+                    except OSError: pass
+                    return self._send_json({"ok": True})
                 if path == "/api/player/seek":
                     pos = float(body.get("position") or 0.0)
                     st = state.player.seek(pos)
-                    self._send_json({"ok": True, "state": st})
-                    return
-
+                    return self._send_json({"ok": True, "state": st})
                 if path == "/api/player/next":
                     st = state.player.next_track()
-                    self._send_json({"ok": True, "state": st})
-                    return
-
+                    return self._send_json({"ok": True, "state": st})
                 if path == "/api/player/prev":
                     st = state.player.prev_track()
-                    self._send_json({"ok": True, "state": st})
-                    return
-
+                    return self._send_json({"ok": True, "state": st})
                 if path == "/api/player/volume":
                     vol = body.get("volume")
                     muted = body.get("muted")
-                    st = state.player.set_volume(
-                        volume=float(vol) if vol is not None else None,
-                        muted=bool(muted) if muted is not None else None,
-                    )
-                    self._send_json({"ok": True, "state": st})
-                    return
-
+                    st = state.player.set_volume(volume=float(vol) if vol is not None else None, muted=bool(muted) if muted is not None else None,)
+                    return self._send_json({"ok": True, "state": st})
                 if path == "/api/player/mode":
                     mode = str(body.get("mode") or "order")
                     st = state.player.set_mode(mode)
-                    self._send_json({"ok": True, "state": st})
-                    return
-
+                    return self._send_json({"ok": True, "state": st})
                 if path == "/api/player/config":
                     has_device = "device_name" in body
                     raw_dev = body.get("device_name")
@@ -1308,131 +1072,119 @@ def _make_handler(state: _WebAppState) -> type[BaseHTTPRequestHandler]:
                         target_sample_rate=int(body["target_sample_rate"]) if "target_sample_rate" in body else None,
                         buffer_ms=int(body["buffer_ms"]) if "buffer_ms" in body else None,
                     )
-                    self._send_json({"ok": True, "state": st})
-                    return
-
+                    return self._send_json({"ok": True, "state": st})
                 if path == "/api/player/queue/add":
                     files = body.get("files")
-                    if not isinstance(files, list) or not files:
-                        self._send_json({"error": "files 必须为非空数组"}, status=HTTPStatus.BAD_REQUEST)
-                        return
+                    if not isinstance(files, list) or not files: return self._send_json({"error": "files 必须为非空数组"}, status=HTTPStatus.BAD_REQUEST)
                     st = state.player.add_to_queue([str(f) for f in files if f])
-                    self._send_json({"ok": True, "state": st})
-                    return
-
+                    return self._send_json({"ok": True, "state": st})
                 if path == "/api/player/queue/next":
                     files = body.get("files")
-                    if not isinstance(files, list) or not files:
-                        self._send_json({"error": "files 必须为非空数组"}, status=HTTPStatus.BAD_REQUEST)
-                        return
+                    if not isinstance(files, list) or not files: return self._send_json({"error": "files 必须为非空数组"}, status=HTTPStatus.BAD_REQUEST)
                     st = state.player.play_next([str(f) for f in files if f])
-                    self._send_json({"ok": True, "state": st})
-                    return
-
+                    return self._send_json({"ok": True, "state": st})
                 if path == "/api/player/queue/remove":
                     raw_idx = body.get("index")
                     try:
                         idx = int(raw_idx)
-                    except (TypeError, ValueError):
-                        self._send_json({"error": "index 必须为整数"}, status=HTTPStatus.BAD_REQUEST)
-                        return
+                    except (TypeError, ValueError): return self._send_json({"error": "index 必须为整数"}, status=HTTPStatus.BAD_REQUEST)
                     st = state.player.remove_from_queue(idx)
-                    self._send_json({"ok": True, "state": st})
-                    return
-
+                    return self._send_json({"ok": True, "state": st})
+                if path == "/api/player/queue/move":
+                    try:
+                        fi, ti = int(body.get("from_index")), int(body.get("to_index"))
+                    except (TypeError, ValueError): return self._send_json({"error": "from_index/to_index 必须为整数"}, status=HTTPStatus.BAD_REQUEST)
+                    return self._send_json({"ok": True, "state": state.player.move_queue_item(fi, ti)})
                 if path == "/api/player/queue/clear":
                     st = state.player.clear_queue()
-                    self._send_json({"ok": True, "state": st})
-                    return
-
+                    return self._send_json({"ok": True, "state": st})
                 if path == "/api/favorites/toggle":
                     file_key = str(body.get("file") or "").strip()
-                    if not file_key:
-                        self._send_json({"error": "缺少文件路径"}, status=HTTPStatus.BAD_REQUEST)
-                        return
+                    if not file_key: return self._send_json({"error": "缺少文件路径"}, status=HTTPStatus.BAD_REQUEST)
                     favorited, files = state.playlists.toggle_favorite(file_key)
-                    self._send_json({"ok": True, "favorited": favorited, "files": files})
-                    return
-
+                    return self._send_json({"ok": True, "favorited": favorited, "files": files})
                 if path == "/api/recent/record":
                     file_key = str(body.get("file") or "").strip()
-                    if not file_key:
-                        self._send_json({"error": "缺少文件路径"}, status=HTTPStatus.BAD_REQUEST)
-                        return
+                    if not file_key: return self._send_json({"error": "缺少文件路径"}, status=HTTPStatus.BAD_REQUEST)
                     state.playlists.record_recent(file_key)
-                    self._send_json({"ok": True})
-                    return
-
+                    return self._send_json({"ok": True})
                 if path == "/api/recent/clear":
                     state.playlists.clear_recent()
-                    self._send_json({"ok": True})
-                    return
-
+                    return self._send_json({"ok": True})
                 if path == "/api/playlists/create":
                     name = str(body.get("name") or "")
                     tracks = body.get("tracks") if isinstance(body.get("tracks"), list) else None
                     pl = state.playlists.create_playlist(name, tracks=tracks)
-                    self._send_json({"ok": True, "playlist": pl})
-                    return
-
+                    return self._send_json({"ok": True, "playlist": pl})
                 if path == "/api/playlists/rename":
                     pid = str(body.get("id") or "")
                     name = str(body.get("name") or "")
                     pl = state.playlists.rename_playlist(pid, name)
-                    self._send_json({"ok": True, "playlist": pl})
-                    return
-
+                    return self._send_json({"ok": True, "playlist": pl})
                 if path == "/api/playlists/delete":
                     pid = str(body.get("id") or "")
                     state.playlists.delete_playlist(pid)
-                    self._send_json({"ok": True})
-                    return
-
+                    return self._send_json({"ok": True})
                 if path == "/api/playlists/add-tracks":
                     pid = str(body.get("id") or "")
                     files = body.get("files")
-                    if not isinstance(files, list) or not files:
-                        self._send_json({"error": "files 必须为非空数组"}, status=HTTPStatus.BAD_REQUEST)
-                        return
+                    if not isinstance(files, list) or not files: return self._send_json({"error": "files 必须为非空数组"}, status=HTTPStatus.BAD_REQUEST)
                     res = state.playlists.add_tracks(pid, [str(f) for f in files if f])
-                    self._send_json({"ok": True, "playlist": res})
-                    return
-
+                    return self._send_json({"ok": True, "playlist": res})
                 if path == "/api/playlists/remove-tracks":
                     pid = str(body.get("id") or "")
                     files = body.get("files") if isinstance(body.get("files"), list) else None
                     indices = body.get("indices") if isinstance(body.get("indices"), list) else None
                     res = state.playlists.remove_tracks(pid, files=files, indices=indices)
-                    self._send_json({"ok": True, "playlist": res})
+                    return self._send_json({"ok": True, "playlist": res})
+                if path == "/api/playlists/reorder":
+                    pid = str(body.get("id") or "")
+                    try:
+                        fi, ti = int(body.get("from_index")), int(body.get("to_index"))
+                    except (TypeError, ValueError): return self._send_json({"error": "from_index/to_index 必须为整数"}, status=HTTPStatus.BAD_REQUEST)
+                    return self._send_json({"ok": True, "playlist": state.playlists.reorder_tracks(pid, fi, ti)})
+                if path == "/api/fs/pick-folder":
+                    chosen = _pick_folder_macos()
+                    if not chosen: return self._send_json({"ok": True, "cancelled": True})
+                    files = scan_folder_audio_files(chosen, music_dir=state.music_dir, recursive=True)
+                    self._send_json({"ok": True, "cancelled": False, "path": chosen, "name": Path(chosen).name, "audio_count": len(files), "files": files,})
                     return
-
+                if path == "/api/fs/pick-files":
+                    chosen_files = _pick_audio_files_macos()
+                    if chosen_files is None: return self._send_json({"ok": True, "cancelled": True, "files": []})
+                    normalized = [normalize_track_path(p, state.music_dir) for p in chosen_files]
+                    return self._send_json({"ok": True, "cancelled": False, "files": normalized})
+                if path == "/api/playlists/import-folder":
+                    folder_raw = str(body.get("folder") or "").strip()
+                    if not folder_raw: return self._send_json({"error": "请提供文件夹路径"}, status=HTTPStatus.BAD_REQUEST)
+                    recursive = bool(body.get("recursive", True))
+                    files = scan_folder_audio_files(folder_raw, music_dir=state.music_dir, recursive=recursive)
+                    if not files: return self._send_json({"error": "该文件夹下未找到支持的音频文件"}, status=HTTPStatus.BAD_REQUEST)
+                    pid = str(body.get("playlist_id") or "").strip()
+                    if pid:
+                        res = state.playlists.add_tracks(pid, files)
+                        return self._send_json({"ok": True, "playlist": res, "added": res["added"], "total_found": len(files)})
+                    pl_name = str(body.get("name") or "").strip() or Path(folder_raw).expanduser().resolve().name
+                    pl = state.playlists.create_playlist(pl_name, tracks=files)
+                    return self._send_json({"ok": True, "playlist": pl, "added": len(files), "total_found": len(files)})
                 if path == "/api/playlists/import-foobar":
                     res = state.playlists.import_from_foobar()
-                    self._send_json({"ok": True, **res})
-                    return
-
+                    return self._send_json({"ok": True, **res})
                 if path == "/api/playlists/import-online":
                     url = str(body.get("url") or "").strip()
-                    if not url:
-                        self._send_json({"error": "请输入歌单链接或 ID"}, status=HTTPStatus.BAD_REQUEST)
-                        return
+                    if not url: return self._send_json({"error": "请输入歌单链接或 ID"}, status=HTTPStatus.BAD_REQUEST)
                     try:
                         remote = fetch_online_playlist(url)
-                    except (ValueError, NotImplementedError) as exc:
-                        self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
-                        return
+                    except (ValueError, NotImplementedError) as exc: return self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
                     diff = match_playlist_against_library(remote.get("tracks") or [], state.library)
-                    self._send_json({"ok": True, "playlist": remote, "diff": diff})
-                    return
-
+                    return self._send_json({"ok": True, "playlist": remote, "diff": diff})
                 if path == "/api/playlists/import-online/apply":
                     name = str(body.get("name") or "导入的歌单").strip() or "导入的歌单"
                     local_files = body.get("local_files") if isinstance(body.get("local_files"), list) else []
                     missing_tracks = body.get("missing_tracks") if isinstance(body.get("missing_tracks"), list) else []
                     download_missing = bool(body.get("download_missing", False))
                     created_pl = None
-                    if local_files:
-                        created_pl = state.playlists.create_playlist(name, tracks=[str(f) for f in local_files if f])
+                    if local_files: created_pl = state.playlists.create_playlist(name, tracks=[str(f) for f in local_files if f])
                     queued_count = 0
                     if download_missing and missing_tracks:
                         items_copy = list(missing_tracks)
@@ -1444,16 +1196,11 @@ def _make_handler(state: _WebAppState) -> type[BaseHTTPRequestHandler]:
                                     title = str(t.get("title") or "").strip()
                                     artist = str(t.get("artist") or "").strip()
                                     query = f"{artist} {title}".strip()
-                                    if not query:
-                                        continue
+                                    if not query: continue
                                     client = PyMusicDLClient(search_size_per_source=3)
                                     results = client.search(query)
-                                    if not results:
-                                        continue
-                                    results.sort(
-                                        key=lambda s: (int(s.get("quality_tier") or 0), float(client.score_match(s, query))),
-                                        reverse=True,
-                                    )
+                                    if not results: continue
+                                    results.sort(key=lambda s: (int(s.get("quality_tier") or 0), float(client.score_match(s, query))), reverse=True,)
                                     best = results[0]
                                     base_name = f"{artist} - {title}" if artist and title else (title or artist)
                                     filename = _sanitize_filename(base_name)
@@ -1471,13 +1218,9 @@ def _make_handler(state: _WebAppState) -> type[BaseHTTPRequestHandler]:
                                             "quality_label": str(best.get("quality") or best.get("ext") or ""),
                                         },
                                     )
-                                except Exception:
-                                    continue
-
+                                except Exception: continue
                         threading.Thread(target=_queue_missing, daemon=True, name="playlist-import-dl").start()
-                    self._send_json({"ok": True, "playlist": created_pl, "queued_missing": queued_count})
-                    return
-
+                    return self._send_json({"ok": True, "playlist": created_pl, "queued_missing": queued_count})
                 if path == "/api/quality/check":
                     is_batch = bool(body.get("batch", False))
                     if not is_batch:
@@ -1488,43 +1231,25 @@ def _make_handler(state: _WebAppState) -> type[BaseHTTPRequestHandler]:
                         cutoff = res.get("cutoff_hz")
                         try:
                             rel = str(resolved.relative_to(state.music_dir.resolve()))
-                        except ValueError:
-                            rel = resolved.name
+                        except ValueError: rel = resolved.name
                         state.library.update_lossless_verdict(rel, verdict, cutoff)
-                        self._send_json({"ok": True, "file": rel, "result": res})
-                        return
-
+                        return self._send_json({"ok": True, "file": rel, "result": res})
                     limit = max(1, min(200, int(body.get("limit") or 30)))
                     with state._quality_lock:
-                        if state._quality_batch["running"]:
-                            self._send_json({"ok": True, "batch": dict(state._quality_batch)})
-                            return
+                        if state._quality_batch["running"]: return self._send_json({"ok": True, "batch": dict(state._quality_batch)})
                         unchecked = state.library.get_quality_summary()["unchecked_files"][:limit]
-                        state._quality_batch = {
-                            "running": bool(unchecked),
-                            "done": 0,
-                            "total": len(unchecked),
-                            "current": "",
-                            "error": None,
-                        }
+                        state._quality_batch = {"running": bool(unchecked), "done": 0, "total": len(unchecked), "current": "", "error": None,}
                         snap = dict(state._quality_batch)
-
                     if unchecked:
                         def _run_batch() -> None:
                             for idx, rel in enumerate(unchecked, start=1):
-                                with state._quality_lock:
-                                    state._quality_batch["current"] = rel
+                                with state._quality_lock: state._quality_batch["current"] = rel
                                 try:
                                     resolved = _resolve_in_music_dir(rel, state.music_dir)
                                     res = check_lossless(resolved)
-                                    state.library.update_lossless_verdict(
-                                        rel,
-                                        str(res.get("verdict") or ""),
-                                        res.get("cutoff_hz"),
-                                    )
+                                    state.library.update_lossless_verdict(rel, str(res.get("verdict") or ""), res.get("cutoff_hz"),)
                                 except Exception as exc:
-                                    with state._quality_lock:
-                                        state._quality_batch["error"] = str(exc)
+                                    with state._quality_lock: state._quality_batch["error"] = str(exc)
                                 with state._quality_lock:
                                     state._quality_batch["done"] = idx
                                     q_snap = dict(state._quality_batch)
@@ -1534,167 +1259,116 @@ def _make_handler(state: _WebAppState) -> type[BaseHTTPRequestHandler]:
                                 state._quality_batch["current"] = ""
                                 q_done = dict(state._quality_batch)
                             state._broadcast_sse("quality_changed", q_done)
-
                         threading.Thread(target=_run_batch, daemon=True, name="quality-batch").start()
-                    self._send_json({"ok": True, "batch": snap})
-                    return
-
+                    return self._send_json({"ok": True, "batch": snap})
                 if path == "/api/reveal":
                     resolved = _resolve_in_music_dir(str(body.get("file") or ""), state.music_dir)
                     subprocess.run(["open", "-R", str(resolved)], check=True)
-                    self._send_json({"ok": True, "file": resolved.name})
-                    return
-
+                    return self._send_json({"ok": True, "file": resolved.name})
                 if path == "/api/remote/cmd":
                     req_pin = (self.headers.get("X-Remote-Pin") or str(body.get("pin") or "")).strip()
-                    if not req_pin or req_pin != state.remote_pin:
-                        self._send_json({"error": "PIN 校验失败"}, status=HTTPStatus.UNAUTHORIZED)
-                        return
+                    if not req_pin or req_pin != state.remote_pin: return self._send_json({"error": "PIN 校验失败"}, status=HTTPStatus.UNAUTHORIZED)
                     action = str(body.get("action") or "state").strip().lower()
-                    if action == "play_pause":
-                        st = state.player.toggle_pause()
-                    elif action == "next":
-                        st = state.player.next_track()
-                    elif action == "prev":
-                        st = state.player.prev_track()
+                    if action == "play_pause": st = state.player.toggle_pause()
+                    elif action == "next": st = state.player.next_track()
+                    elif action == "prev": st = state.player.prev_track()
                     elif action == "volume":
                         val = float(body.get("value") if body.get("value") is not None else 0.75)
                         st = state.player.set_volume(volume=val)
-                    else:
-                        st = state.player.get_state()
-                    self._send_json({"ok": True, "state": st})
-                    return
-
+                    else: st = state.player.get_state()
+                    return self._send_json({"ok": True, "state": st})
                 if path == "/api/menubar/lyric":
                     text = str(body.get("text") or "")
                     if state.menubar is not None:
                         try:
                             state.menubar.set_lyric_line(text)
-                        except Exception:
-                            pass
-                    self._send_json({"ok": True})
-                    return
-
+                        except Exception: pass
+                    return self._send_json({"ok": True})
                 if path == "/api/foobar/open":
                     subprocess.run(["open", "-a", "foobar2000"], check=False)
-                    self._send_json({"ok": True})
-                    return
-
+                    return self._send_json({"ok": True})
                 if path == "/api/library/sync":
                     force = bool(body.get("force", False))
-                    if not state.music_dir.exists():
-                        self._send_json({"error": f"音乐目录不存在: {state.music_dir}"}, status=HTTPStatus.BAD_REQUEST)
-                        return
+                    if not state.music_dir.exists(): return self._send_json({"error": f"音乐目录不存在: {state.music_dir}"}, status=HTTPStatus.BAD_REQUEST)
                     stats = state.library.sync(force_full=force)
-                    self._send_json({"ok": True, **stats})
-                    return
-
+                    return self._send_json({"ok": True, **stats})
                 if path == "/api/library/replaygain":
                     file_key = str(body.get("file") or "")
                     resolved = _resolve_in_music_dir(file_key, state.music_dir)
                     rg = compute_replaygain_ebur128(resolved)
-                    if rg is None:
-                        self._send_json({"error": "无法计算响度（文件为空或静音）"}, status=HTTPStatus.BAD_REQUEST)
-                        return
+                    if rg is None: return self._send_json({"error": "无法计算响度（文件为空或静音）"}, status=HTTPStatus.BAD_REQUEST)
                     ok = write_replaygain_tags(resolved, rg["track_gain_db"], rg["track_peak"])
-                    if not ok:
-                        self._send_json({"error": "该格式暂不支持写入 ReplayGain 标签"}, status=HTTPStatus.BAD_REQUEST)
-                        return
-                    self._send_json({"ok": True, "file": file_key, "replaygain": rg})
-                    return
-
+                    if not ok: return self._send_json({"error": "该格式暂不支持写入 ReplayGain 标签"}, status=HTTPStatus.BAD_REQUEST)
+                    return self._send_json({"ok": True, "file": file_key, "replaygain": rg})
                 if path == "/api/tags/update":
                     file_key = str(body.get("file") or "")
                     resolved = _resolve_in_music_dir(file_key, state.music_dir)
                     raw_updates = body.get("updates")
-                    if not isinstance(raw_updates, dict):
-                        self._send_json({"error": "updates 必须为对象"}, status=HTTPStatus.BAD_REQUEST)
-                        return
-                    filtered = {
-                        k: str(v).strip()
-                        for k, v in raw_updates.items()
-                        if k in ALLOWED_TAG_KEYS and v is not None
-                    }
-                    if not filtered:
-                        self._send_json({"error": "没有可更新的标签字段"}, status=HTTPStatus.BAD_REQUEST)
-                        return
-
+                    if not isinstance(raw_updates, dict): return self._send_json({"error": "updates 必须为对象"}, status=HTTPStatus.BAD_REQUEST)
+                    filtered = {k: str(v).strip() for k, v in raw_updates.items() if k in ALLOWED_TAG_KEYS and v is not None}
+                    if not filtered: return self._send_json({"error": "没有可更新的标签字段"}, status=HTTPStatus.BAD_REQUEST)
                     write_tags(resolved, filtered)
-                    updated_item = state.library.upsert_track(resolved)
                     try:
-                        _upsert_manifest_track(state, resolved, file_key)
-                    except Exception:
-                        pass
-
-                    self._send_json({"ok": True, "track": updated_item})
-                    return
-
+                        in_music_dir = resolved.is_relative_to(state.music_dir.resolve())
+                    except AttributeError: in_music_dir = str(state.music_dir.resolve()) in str(resolved)
+                    if in_music_dir:
+                        updated_item = state.library.upsert_track(resolved)
+                        try:
+                            _upsert_manifest_track(state, resolved, file_key)
+                        except Exception: pass
+                    else:
+                        with _EXT_META_LOCK:
+                            for k in [k for k in _EXT_META_CACHE if k[0] == str(resolved)]: _EXT_META_CACHE.pop(k, None)
+                        updated_item = _read_external_track_meta(resolved)
+                    return self._send_json({"ok": True, "track": updated_item})
                 if path == "/api/tags/batch":
                     items = body.get("items")
-                    if not isinstance(items, list) or not items:
-                        self._send_json({"error": "items 必须为非空数组"}, status=HTTPStatus.BAD_REQUEST)
-                        return
+                    if not isinstance(items, list) or not items: return self._send_json({"error": "items 必须为非空数组"}, status=HTTPStatus.BAD_REQUEST)
                     res = batch_update_tags(items, state.music_dir)
                     for rel_f in res.get("changed_files") or []:
                         try:
                             state.library.upsert_track(_resolve_in_music_dir(rel_f, state.music_dir))
-                        except Exception:
-                            pass
-                    self._send_json({"ok": True, **res})
-                    return
-
+                        except Exception: pass
+                    return self._send_json({"ok": True, **res})
                 if path == "/api/tags/rollback":
                     backup_name = str(body.get("backup") or "").strip()
-                    if not backup_name:
-                        self._send_json({"error": "缺少 backup 参数"}, status=HTTPStatus.BAD_REQUEST)
-                        return
+                    if not backup_name: return self._send_json({"error": "缺少 backup 参数"}, status=HTTPStatus.BAD_REQUEST)
                     res = rollback_tag_backup(backup_name, state.music_dir)
                     for rel_f in res.get("restored_files") or []:
                         try:
                             state.library.upsert_track(_resolve_in_music_dir(rel_f, state.music_dir))
-                        except Exception:
-                            pass
-                    self._send_json({"ok": True, **res})
-                    return
-
+                        except Exception: pass
+                    return self._send_json({"ok": True, **res})
                 if path == "/api/lyrics/offset":
                     file_key = str(body.get("file") or "")
                     resolved = _resolve_in_music_dir(file_key, state.music_dir)
                     try:
                         offset_ms = int(body.get("offset_ms", 0))
-                    except (TypeError, ValueError):
-                        self._send_json({"error": "offset_ms 必须为整数"}, status=HTTPStatus.BAD_REQUEST)
-                        return
+                    except (TypeError, ValueError): return self._send_json({"error": "offset_ms 必须为整数"}, status=HTTPStatus.BAD_REQUEST)
                     offset_ms = max(-60000, min(60000, offset_ms))
                     ok = set_lrc_offset(resolved, offset_ms)
-                    if not ok:
-                        self._send_json({"error": "未找到可写入偏移的歌词文件"}, status=HTTPStatus.BAD_REQUEST)
-                        return
-                    self._send_json({"ok": True, "file": file_key, "offset_ms": offset_ms})
-                    return
-
+                    if not ok: return self._send_json({"error": "未找到可写入偏移的歌词文件"}, status=HTTPStatus.BAD_REQUEST)
+                    return self._send_json({"ok": True, "file": file_key, "offset_ms": offset_ms})
                 self._send_json({"error": "Not found"}, status=HTTPStatus.NOT_FOUND)
-            except ValueError as exc:
-                self._send_json({"error": str(exc)}, status=HTTPStatus.FORBIDDEN)
-            except FileNotFoundError as exc:
-                self._send_json({"error": str(exc)}, status=HTTPStatus.NOT_FOUND)
-            except Exception as exc:
-                self._send_json({"error": str(exc)}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
-
+            except ValueError as exc: self._send_json({"error": str(exc)}, status=HTTPStatus.FORBIDDEN)
+            except FileNotFoundError as exc: self._send_json({"error": str(exc)}, status=HTTPStatus.NOT_FOUND)
+            except Exception as exc: self._send_json({"error": str(exc)}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
     return MusicDLWebHandler
-
 
 def _local_ui_url(host: str, port: int) -> str:
     ui_host = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
     return f"http://{ui_host}:{port}/"
 
-
-def run_web_server(
-    host: str = DEFAULT_HOST,
-    port: int = DEFAULT_PORT,
-    music_dir: str | Path = DEFAULT_MUSIC_DIR,
-    open_browser: bool = True,
-) -> int:
+def run_web_server(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT, music_dir: str | Path = DEFAULT_MUSIC_DIR, open_browser: bool = True,) -> int:
+    use_macos_runloop = False
+    if sys.platform == "darwin":
+        try:
+            from AppKit import NSApplication, NSApplicationActivationPolicyAccessory  # type: ignore
+            from Foundation import NSDate, NSDefaultRunLoopMode, NSRunLoop  # type: ignore
+            app = NSApplication.sharedApplication()
+            app.setActivationPolicy_(NSApplicationActivationPolicyAccessory)
+            use_macos_runloop = True
+        except Exception: use_macos_runloop = False
     state = _WebAppState(music_dir=Path(music_dir))
     server = ThreadingHTTPServer((host, port), _make_handler(state))
     state.server_port = int(server.server_address[1])
@@ -1702,18 +1376,27 @@ def run_web_server(
     print(f"MusicDL Studio 已启动: {url}")
     print(f"音乐目录: {state.music_dir}")
     print("按 Ctrl+C 停止服务。")
-
     if open_browser:
         def _open() -> None:
             time.sleep(0.4)
             webbrowser.open(url)
-
         threading.Thread(target=_open, daemon=True).start()
-
+    if use_macos_runloop:
+        srv_thread = threading.Thread(target=server.serve_forever, daemon=True, name="musicdl-web-http",)
+        srv_thread.start()
+        run_loop = NSRunLoop.currentRunLoop()
+        try:
+            while srv_thread.is_alive():
+                run_loop.runMode_beforeDate_(NSDefaultRunLoopMode, NSDate.dateWithTimeIntervalSinceNow_(0.1),)
+        except KeyboardInterrupt: print("\n正在停止 MusicDL Studio...")
+        finally:
+            server.shutdown()
+            state.shutdown()
+            server.server_close()
+        return 0
     try:
         server.serve_forever()
-    except KeyboardInterrupt:
-        print("\n正在停止 MusicDL Studio...")
+    except KeyboardInterrupt: print("\n正在停止 MusicDL Studio...")
     finally:
         state.shutdown()
         server.server_close()

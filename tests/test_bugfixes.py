@@ -174,6 +174,72 @@ class TestLanHostAndWebUiFixes(unittest.TestCase):
         self.assertEqual(html.count("e.key.toLowerCase()==='k'"), 1)
         self.assertIn("upsampled", html)
 
+    def test_iter_decoded_frames_skips_isolated_corrupt_packet(self) -> None:
+        import av
+        from musicdl_tool.player import _iter_decoded_frames
+
+        class _Pkt:
+            def __init__(self, result):
+                self._result = result
+
+            def decode(self):
+                if isinstance(self._result, Exception):
+                    raise self._result
+                return self._result
+
+        class _FakeContainer:
+            def __init__(self, packets):
+                self._packets = packets
+
+            def demux(self, _stream):
+                return iter(self._packets)
+
+        # Isolated trailing InvalidDataError after valid frames should end cleanly
+        c_ok = _FakeContainer([
+            _Pkt(["f1", "f2"]),
+            _Pkt(av.error.InvalidDataError(1094995529, "Invalid data")),
+        ])
+        self.assertEqual(list(_iter_decoded_frames(c_ok, None)), ["f1", "f2"])
+
+        # Completely unreadable stream (0 decoded frames + repeated errors) should raise
+        c_bad = _FakeContainer([
+            _Pkt(av.error.InvalidDataError(1094995529, "Invalid data"))
+            for _ in range(5)
+        ])
+        with self.assertRaises(av.error.InvalidDataError):
+            list(_iter_decoded_frames(c_bad, None, max_consecutive_errors=3))
+
+    def test_download_queue_unmounted_volume_init_and_error(self) -> None:
+        import tempfile
+        import time
+        from musicdl_tool.download_queue import DownloadQueueManager
+
+        with tempfile.TemporaryDirectory() as td:
+            mgr = DownloadQueueManager(
+                music_dir=Path("/Volumes/__musicdl_nonexistent_vol__/音乐"),
+                db_path=Path(td) / "dl.db",
+            )
+            try:
+                job = mgr.enqueue(
+                    candidate_id="unmounted-1",
+                    engine="go",
+                    song={"name": "Test", "artist": "Tester"},
+                    filename="Test",
+                )
+                job_id = job["job_id"]
+                deadline = time.monotonic() + 5.0
+                cur = None
+                while time.monotonic() < deadline:
+                    cur = mgr.get_job(job_id)
+                    if cur and cur.get("stage") in ("done", "error", "cancelled"):
+                        break
+                    time.sleep(0.05)
+                self.assertIsNotNone(cur)
+                self.assertEqual(cur["stage"], "error")
+                self.assertIn("未挂载", cur.get("error") or "")
+            finally:
+                mgr.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import os
 import queue
 import random
@@ -27,14 +28,8 @@ from mutagen.oggvorbis import OggVorbis
 
 from . import coreaudio
 from .client import PROJECT_ROOT
-from .dsp import (
-    VALID_REPLAYGAIN_MODES,
-    EqualizerGraph,
-    apply_gain_soft_clip,
-    db_to_linear,
-    read_replaygain_db,
-)
-from .tags import read_tags
+from .dsp import (VALID_REPLAYGAIN_MODES, EqualizerGraph, apply_gain_soft_clip, db_to_linear, read_replaygain_db,)
+from .tags import AUDIO_EXTS, read_tags
 
 DEFAULT_PLAYER_STATE_PATH = PROJECT_ROOT / "data" / "player_state.json"
 VALID_PLAY_MODES = ("order", "repeat_all", "repeat_one", "shuffle")
@@ -42,6 +37,71 @@ SUPPORTED_SAMPLE_RATES = (44100, 48000, 88200, 96000, 176400, 192000)
 
 _EOF_SENTINEL = object()
 _DISPATCH_STOP = object()
+_FADE_MS = 12.0
+_PREBUFFER_CHUNKS = 8
+_PCM_QUEUE_MAXSIZE = 256
+_OUTPUT_BLOCKSIZE = 2048
+
+def _apply_gain_ramp(chunk: np.ndarray, start_gain: float, target_gain: float, step: float,) -> tuple[np.ndarray, float]:
+    n = int(chunk.shape[0]) if chunk.ndim >= 1 else 0
+    if n == 0: return chunk, float(start_gain)
+    sg = float(start_gain)
+    tg = float(target_gain)
+    diff = tg - sg
+    if abs(diff) <= 1e-6:
+        if tg <= 0.0: return np.zeros_like(chunk, dtype=np.float32), 0.0
+        if abs(tg - 1.0) <= 1e-6: return np.ascontiguousarray(chunk, dtype=np.float32), 1.0
+        return np.ascontiguousarray(chunk * np.float32(tg), dtype=np.float32), tg
+    eff_step = max(float(step), 1e-6)
+    steps_needed = max(1, int(math.ceil(abs(diff) / eff_step)))
+    if steps_needed <= n:
+        end_gain = tg
+        ramp = np.linspace(sg + math.copysign(eff_step, diff), tg, steps_needed, dtype=np.float32)
+        if steps_needed < n:
+            out = np.empty_like(chunk, dtype=np.float32)
+            out[:steps_needed] = chunk[:steps_needed] * ramp[:, None]
+            if tg <= 0.0: out[steps_needed:] = 0.0
+            elif abs(tg - 1.0) <= 1e-6: out[steps_needed:] = chunk[steps_needed:]
+            else: out[steps_needed:] = chunk[steps_needed:] * np.float32(tg)
+            return out, end_gain
+        return np.ascontiguousarray(chunk * ramp[:, None], dtype=np.float32), end_gain
+    end_gain = sg + math.copysign(eff_step * n, diff)
+    if (diff > 0 and end_gain > tg) or (diff < 0 and end_gain < tg): end_gain = tg
+    ramp = np.linspace(sg + math.copysign(eff_step, diff), end_gain, n, dtype=np.float32)
+    return np.ascontiguousarray(chunk * ramp[:, None], dtype=np.float32), float(end_gain)
+
+def _apply_gain_ramp_into(src: np.ndarray, dst: np.ndarray, start_gain: float, target_gain: float, step: float,) -> float:
+    n = int(src.shape[0]) if src.ndim >= 1 else 0
+    if n == 0: return float(start_gain)
+    sg = float(start_gain)
+    tg = float(target_gain)
+    diff = tg - sg
+    if abs(diff) <= 1e-6:
+        if tg <= 0.0:
+            dst.fill(0.0)
+            return 0.0
+        if abs(tg - 1.0) <= 1e-6:
+            if src is not dst: np.copyto(dst, src)
+            return 1.0
+        np.multiply(src, np.float32(tg), out=dst)
+        return tg
+    eff_step = max(float(step), 1e-6)
+    steps_needed = max(1, int(math.ceil(abs(diff) / eff_step)))
+    if steps_needed <= n:
+        end_gain = tg
+        ramp = np.linspace(sg + math.copysign(eff_step, diff), tg, steps_needed, dtype=np.float32)
+        np.multiply(src[:steps_needed], ramp[:, None], out=dst[:steps_needed])
+        if steps_needed < n:
+            if tg <= 0.0: dst[steps_needed:].fill(0.0)
+            elif abs(tg - 1.0) <= 1e-6:
+                if src is not dst: np.copyto(dst[steps_needed:], src[steps_needed:])
+            else: np.multiply(src[steps_needed:], np.float32(tg), out=dst[steps_needed:])
+        return float(end_gain)
+    end_gain = sg + math.copysign(eff_step * n, diff)
+    if (diff > 0 and end_gain > tg) or (diff < 0 and end_gain < tg): end_gain = tg
+    ramp = np.linspace(sg + math.copysign(eff_step, diff), end_gain, n, dtype=np.float32)
+    np.multiply(src, ramp[:, None], out=dst)
+    return float(end_gain)
 _DEFAULT_CONFIG: dict[str, Any] = {
     "device_name": None,
     "resample_enabled": False,
@@ -59,7 +119,6 @@ _DEFAULT_CONFIG: dict[str, Any] = {
     "play_mode": "order",
 }
 
-
 @dataclass(slots=True)
 class _TrackBoundary:
     rel_path: str
@@ -73,30 +132,20 @@ class _TrackBoundary:
     push_history: bool
     prev_queue_index: int
 
-
 _PA_LOCK = threading.Lock()
 
-
 def _list_coreaudio_devices_live() -> list[dict[str, Any]] | None:
-    """Query live macOS CoreAudio output devices without disturbing active PortAudio streams."""
-    if sys.platform != "darwin":
-        return None
+    if sys.platform != "darwin": return None
     try:
-        out = subprocess.check_output(
-            ["system_profiler", "SPAudioDataType", "-json"],
-            timeout=3.0,
-            stderr=subprocess.DEVNULL,
-        )
+        out = subprocess.check_output(["system_profiler", "SPAudioDataType", "-json"], timeout=3.0, stderr=subprocess.DEVNULL,)
         data = json.loads(out)
         items = data.get("SPAudioDataType", [{}])[0].get("_items", [])
         result: list[dict[str, Any]] = []
         for item in items:
             max_out = int(item.get("coreaudio_device_output") or 0)
-            if max_out <= 0:
-                continue
+            if max_out <= 0: continue
             name = str(item.get("_name") or "").strip()
-            if not name:
-                continue
+            if not name: continue
             result.append(
                 {
                     "index": None,
@@ -107,9 +156,7 @@ def _list_coreaudio_devices_live() -> list[dict[str, Any]] | None:
                 }
             )
         return result or None
-    except Exception:
-        return None
-
+    except Exception: return None
 
 def _list_portaudio_devices() -> list[dict[str, Any]]:
     with _PA_LOCK:
@@ -118,8 +165,7 @@ def _list_portaudio_devices() -> list[dict[str, Any]]:
     result: list[dict[str, Any]] = []
     for idx, dev in enumerate(devices):
         max_out = int(dev.get("max_output_channels") or 0)
-        if max_out <= 0:
-            continue
+        if max_out <= 0: continue
         result.append(
             {
                 "index": idx,
@@ -131,33 +177,22 @@ def _list_portaudio_devices() -> list[dict[str, Any]]:
         )
     return result
 
-
 def _refresh_portaudio() -> None:
-    """Re-initialize PortAudio cache. Caller MUST ensure 0 active streams."""
     with _PA_LOCK:
         sd._terminate()
         sd._initialize()
 
-
 def list_output_devices(live: bool = True) -> list[dict[str, Any]]:
-    """Return available CoreAudio output devices (live on macOS)."""
     pa_devs = _list_portaudio_devices()
-    if not live:
-        return pa_devs
+    if not live: return pa_devs
     live_devs = _list_coreaudio_devices_live()
-    if not live_devs:
-        return pa_devs
+    if not live_devs: return pa_devs
     pa_by_name = {d["name"]: d["index"] for d in pa_devs}
     for dev in live_devs:
-        if dev["name"] in pa_by_name:
-            dev["index"] = pa_by_name[dev["name"]]
+        if dev["name"] in pa_by_name: dev["index"] = pa_by_name[dev["name"]]
     return live_devs
 
-
-def _resolve_device_index(
-    device_name: str | None,
-    allow_refresh: bool = False,
-) -> tuple[int | None, dict[str, Any] | None]:
+def _resolve_device_index(device_name: str | None, allow_refresh: bool = False,) -> tuple[int | None, dict[str, Any] | None]:
     target_name = (device_name or "").strip() or None
     if target_name is None:
         live_devs = _list_coreaudio_devices_live()
@@ -166,78 +201,48 @@ def _resolve_device_index(
                 if d.get("is_default"):
                     target_name = d["name"]
                     break
-
     pa_devs = _list_portaudio_devices()
     if target_name:
         for dev in pa_devs:
-            if dev["name"] == target_name:
-                return dev["index"], dev
+            if dev["name"] == target_name: return dev["index"], dev
         if allow_refresh:
             try:
                 _refresh_portaudio()
                 pa_devs = _list_portaudio_devices()
-            except Exception:
-                pass
+            except Exception: pass
             for dev in pa_devs:
-                if dev["name"] == target_name:
-                    return dev["index"], dev
-
-    if not pa_devs:
-        return None, None
+                if dev["name"] == target_name: return dev["index"], dev
+    if not pa_devs: return None, None
     for dev in pa_devs:
-        if dev["is_default"]:
-            return dev["index"], dev
+        if dev["is_default"]: return dev["index"], dev
     return pa_devs[0]["index"], pa_devs[0]
 
-
-def _pick_supported_samplerate(
-    device_index: int | None,
-    device_info: dict[str, Any] | None,
-    desired_rate: int,
-) -> int:
-    # Try desired rate first
+def _pick_supported_samplerate(device_index: int | None, device_info: dict[str, Any] | None, desired_rate: int,) -> int:
     candidates = [int(desired_rate)]
-    if desired_rate > 192000:
-        # Clamp DSD raw rates (e.g. 352800Hz) to PCM-friendly high rates
-        candidates = [176400, 96000, 88200, 48000, 44100]
+    if desired_rate > 192000: candidates = [176400, 96000, 88200, 48000, 44100]
     if device_info and device_info.get("default_samplerate"):
         dr = int(device_info["default_samplerate"])
-        if dr not in candidates:
-            candidates.append(dr)
+        if dr not in candidates: candidates.append(dr)
     for fallback in (96000, 48000, 44100):
-        if fallback not in candidates:
-            candidates.append(fallback)
-
+        if fallback not in candidates: candidates.append(fallback)
     for rate in candidates:
         try:
-            sd.check_output_settings(
-                device=device_index,
-                channels=2,
-                dtype="float32",
-                samplerate=rate,
-            )
+            sd.check_output_settings(device=device_index, channels=2, dtype="float32", samplerate=rate,)
             return rate
-        except Exception:
-            continue
+        except Exception: continue
     return int(device_info["default_samplerate"]) if device_info else 44100
 
-
 def extract_cover(path: Path) -> tuple[bytes, str] | None:
-    """Extract embedded cover art bytes and MIME type from an audio file."""
     try:
         audio = MutagenFile(str(path), easy=False)
-    except Exception:
-        return None
-    if audio is None:
-        return None
-
+    except Exception: return None
+    if audio is None: return None
     try:
         if isinstance(audio, FLAC):
             if audio.pictures:
                 pic = audio.pictures[0]
                 return bytes(pic.data), pic.mime or "image/jpeg"
             return None
-
         if isinstance(audio, MP4):
             tags = audio.tags or {}
             covers = tags.get("covr")
@@ -246,7 +251,6 @@ def extract_cover(path: Path) -> tuple[bytes, str] | None:
                 mime = "image/png" if getattr(cover, "imageformat", None) == MP4Cover.FORMAT_PNG else "image/jpeg"
                 return bytes(cover), mime
             return None
-
         if isinstance(audio, OggVorbis):
             tags = audio.tags or {}
             b64_pics = tags.get("metadata_block_picture")
@@ -255,43 +259,27 @@ def extract_cover(path: Path) -> tuple[bytes, str] | None:
                 pic = Picture(raw)
                 return bytes(pic.data), pic.mime or "image/jpeg"
             return None
-
-        # ID3-based (MP3, DSF, WAV)
         tags = getattr(audio, "tags", None)
         if tags is not None and hasattr(tags, "values"):
             for frame in tags.values():
                 if getattr(frame, "FrameID", "") == "APIC":
                     data = getattr(frame, "data", None)
-                    if data:
-                        return bytes(data), getattr(frame, "mime", None) or "image/jpeg"
-    except Exception:
-        return None
-
+                    if data: return bytes(data), getattr(frame, "mime", None) or "image/jpeg"
+    except Exception: return None
     return None
 
-
 def extract_lyrics(path: Path) -> tuple[str, str] | None:
-    """Extract lyrics from a sidecar .lrc file or embedded audio tags.
-
-    Returns (text, source) where source is 'lrc' or 'embedded', or None.
-    """
     lrc_path = path.with_suffix(".lrc")
     if lrc_path.exists() and lrc_path.is_file():
         for enc in ("utf-8-sig", "gb18030", "latin-1"):
             try:
                 text = lrc_path.read_text(encoding=enc).strip()
-                if text:
-                    return text, "lrc"
-            except (UnicodeDecodeError, OSError):
-                continue
-
+                if text: return text, "lrc"
+            except (UnicodeDecodeError, OSError): continue
     try:
         audio = MutagenFile(str(path), easy=False)
-    except Exception:
-        return None
-    if audio is None:
-        return None
-
+    except Exception: return None
+    if audio is None: return None
     try:
         if isinstance(audio, (FLAC, OggVorbis)):
             tags = audio.tags or {}
@@ -299,36 +287,25 @@ def extract_lyrics(path: Path) -> tuple[str, str] | None:
             for key in tags.keys():
                 if str(key).lower() in wanted:
                     val = tags.get(key)
-                    if isinstance(val, list):
-                        text = "\n".join(str(v) for v in val if v is not None).strip()
-                    else:
-                        text = str(val or "").strip()
-                    if text:
-                        return text, "embedded"
+                    if isinstance(val, list): text = "\n".join(str(v) for v in val if v is not None).strip()
+                    else: text = str(val or "").strip()
+                    if text: return text, "embedded"
             return None
-
         if isinstance(audio, MP4):
             tags = audio.tags or {}
             val = tags.get("\xa9lyr")
             if val:
                 text = "\n".join(str(v) for v in val if v is not None).strip() if isinstance(val, list) else str(val).strip()
-                if text:
-                    return text, "embedded"
+                if text: return text, "embedded"
             return None
-
-        # ID3-based (MP3, DSF, WAV)
         tags = getattr(audio, "tags", None)
         if tags is not None and hasattr(tags, "values"):
             for frame in tags.values():
                 if getattr(frame, "FrameID", "") == "USLT":
                     text = str(getattr(frame, "text", "") or "").strip()
-                    if text:
-                        return text, "embedded"
-    except Exception:
-        return None
-
+                    if text: return text, "embedded"
+    except Exception: return None
     return None
-
 
 def _build_wav_header(sample_rate: int, channels: int = 2, bits_per_sample: int = 16, data_size: int | None = None) -> bytes:
     byte_rate = sample_rate * channels * (bits_per_sample // 8)
@@ -356,42 +333,51 @@ def _build_wav_header(sample_rate: int, channels: int = 2, bits_per_sample: int 
         subchunk2_size,
     )
 
+def _iter_decoded_frames(container: av.container.InputContainer, audio_stream: av.audio.stream.AudioStream, max_consecutive_errors: int = 32,) -> Iterator[av.AudioFrame]:
+    decoded_frames = 0
+    consecutive_errors = 0
+    demux_iter = container.demux(audio_stream)
+    while True:
+        try:
+            packet = next(demux_iter)
+        except (StopIteration, av.error.EOFError): break
+        except av.FFmpegError:
+            if decoded_frames > 0: break
+            raise
+        try:
+            frames = packet.decode()
+        except av.error.EOFError: break
+        except (av.error.InvalidDataError, av.FFmpegError):
+            consecutive_errors += 1
+            if consecutive_errors >= max_consecutive_errors:
+                if decoded_frames > 0: break
+                raise
+            continue
+        if frames:
+            consecutive_errors = 0
+            for frame in frames:
+                decoded_frames += 1
+                yield frame
 
-def transcode_wav_stream(
-    path: Path,
-    target_rate: int | None = None,
-    start_sec: float = 0.0,
-) -> Iterator[bytes]:
-    """Decode any audio file (including .dsf) via PyAV and yield a 16-bit stereo WAV stream."""
+def transcode_wav_stream(path: Path, target_rate: int | None = None, start_sec: float = 0.0,) -> Iterator[bytes]:
     container = av.open(str(path))
     try:
         audio_stream = next((s for s in container.streams if s.type == "audio"), None)
-        if audio_stream is None:
-            raise ValueError("未找到音频流")
+        if audio_stream is None: raise ValueError("未找到音频流")
         try:
             audio_stream.codec_context.thread_count = 1
-        except Exception:
-            pass
-
+        except Exception: pass
         src_rate = int(audio_stream.rate or 44100)
         is_dsf = path.suffix.lower() == ".dsf"
-        if target_rate and target_rate > 0:
-            out_rate = int(target_rate)
-        elif is_dsf or src_rate > 192000:
-            out_rate = 96000
-        else:
-            out_rate = src_rate
-
+        if target_rate and target_rate > 0: out_rate = int(target_rate)
+        elif is_dsf or src_rate > 192000: out_rate = 96000
+        else: out_rate = src_rate
         duration_sec = 0.0
-        if container.duration:
-            duration_sec = float(container.duration) / float(av.time_base)
-        elif audio_stream.duration and audio_stream.time_base:
-            duration_sec = float(audio_stream.duration * audio_stream.time_base)
-
+        if container.duration: duration_sec = float(container.duration) / float(av.time_base)
+        elif audio_stream.duration and audio_stream.time_base: duration_sec = float(audio_stream.duration * audio_stream.time_base)
         remaining = max(0.0, duration_sec - max(0.0, start_sec)) if duration_sec > 0 else 0.0
         est_data_size = int(round(remaining * out_rate * 2 * 2)) if remaining > 0 else None
         yield _build_wav_header(out_rate, channels=2, bits_per_sample=16, data_size=est_data_size)
-
         resampler = av.AudioResampler(format="s16", layout="stereo", rate=out_rate)
         seek_skip_until = max(0.0, float(start_sec))
         use_skip = False
@@ -400,62 +386,40 @@ def transcode_wav_stream(
                 try:
                     container.seek(int(seek_skip_until * av.time_base))
                     seek_skip_until = 0.0
-                except Exception:
-                    use_skip = True
-            else:
-                use_skip = True
-
-        for frame in container.decode(audio_stream):
+                except Exception: use_skip = True
+            else: use_skip = True
+        for frame in _iter_decoded_frames(container, audio_stream):
             if use_skip and seek_skip_until > 0:
                 pts_sec = float(frame.pts * frame.time_base) if (frame.pts is not None and frame.time_base) else 0.0
                 frame_dur = (frame.samples / float(frame.sample_rate or src_rate)) if frame.samples else 0.0
-                if pts_sec + frame_dur < seek_skip_until:
-                    continue
+                if pts_sec + frame_dur < seek_skip_until: continue
                 use_skip = False
             resampled = resampler.resample(frame)
-            if not resampled:
-                continue
+            if not resampled: continue
             for rframe in resampled:
                 arr = rframe.to_ndarray()
-                # Packed s16 stereo from PyAV has shape (1, samples*2) or (samples, 2)
                 yield arr.tobytes()
-
-        # Flush resampler
         flushed = resampler.resample(None)
         if flushed:
-            for rframe in flushed:
-                yield rframe.to_ndarray().tobytes()
-    finally:
-        container.close()
-
+            for rframe in flushed: yield rframe.to_ndarray().tobytes()
+    finally: container.close()
 
 def _frame_to_stereo_float32(frame: av.AudioFrame) -> np.ndarray:
-    """Convert an av.AudioFrame resampled as format='flt', layout='stereo' to (N, 2) float32."""
     arr = frame.to_ndarray()
     if arr.ndim == 2:
-        if arr.shape[0] == 1:
-            return np.ascontiguousarray(arr[0].reshape(-1, 2), dtype=np.float32)
-        if arr.shape[1] == 2:
-            return np.ascontiguousarray(arr, dtype=np.float32)
-        if arr.shape[0] == 2:
-            return np.ascontiguousarray(arr.T, dtype=np.float32)
+        if arr.shape[0] == 1: return np.ascontiguousarray(arr[0].reshape(-1, 2), dtype=np.float32)
+        if arr.shape[1] == 2: return np.ascontiguousarray(arr, dtype=np.float32)
+        if arr.shape[0] == 2: return np.ascontiguousarray(arr.T, dtype=np.float32)
     return np.ascontiguousarray(arr.reshape(-1, 2), dtype=np.float32)
 
-
 class AudioPlayer:
-    """Thread-safe CoreAudio player powered by PyAV + sounddevice."""
 
-    def __init__(
-        self,
-        music_dir: Path,
-        state_path: Path = DEFAULT_PLAYER_STATE_PATH,
-    ) -> None:
+    def __init__(self, music_dir: Path, state_path: Path = DEFAULT_PLAYER_STATE_PATH,) -> None:
         self.music_dir = Path(music_dir)
         self.state_path = Path(state_path)
         self._lock = threading.Lock()
         self._config: dict[str, Any] = dict(_DEFAULT_CONFIG)
         self._load_config()
-
         self._gen = 0
         self._status = "stopped"  # stopped | playing | paused
         self._error: str | None = None
@@ -472,53 +436,54 @@ class AudioPlayer:
         self._start_offset = 0.0
         self._played_frames = 0
         self._last_position = 0.0
-
         self._queue: list[str] = []
         self._queue_index = -1
         self._shuffle_history: list[int] = []
         self._pending_shuffle_next: tuple[int, int] | None = None
-
+        self._consecutive_track_errors = 0
+        self._restore_saved_playback()
         self._active_stream: sd.OutputStream | None = None
         self._active_thread: threading.Thread | None = None
         self._stop_event = threading.Event()
-
+        self._stream_lock = threading.Lock()
+        self._out_stream: sd.OutputStream | None = None
+        self._writer_thread: threading.Thread | None = None
+        self._stream_key: tuple[int | None, int, int, str | None] | None = None
+        self._stream_closing_ev: threading.Event | None = None
+        self._stream_silenced_ev: threading.Event | None = None
+        self._hog_acquired_dev: str | None = None
+        self._feeder_gen: int = -1
+        self._feeder_queue: queue.Queue[Any] | None = None
+        self._feeder_eof_event: threading.Event | None = None
+        self._feeder_rate: int = 0
+        self._stream_underruns = 0
+        self._queue_underruns = 0
         self._listeners: list[Callable[[str, dict[str, Any]], None]] = []
         self._event_queue: queue.Queue[Any] = queue.Queue(maxsize=64)
-        self._event_thread = threading.Thread(
-            target=self._event_dispatcher,
-            daemon=True,
-            name="audio-event-dispatch",
-        )
+        self._event_thread = threading.Thread(target=self._event_dispatcher, daemon=True, name="audio-event-dispatch",)
         self._event_thread.start()
 
     def add_listener(self, cb: Callable[[str, dict[str, Any]], None]) -> None:
         with self._lock:
-            if cb not in self._listeners:
-                self._listeners.append(cb)
+            if cb not in self._listeners: self._listeners.append(cb)
 
     def _emit_event(self, event_type: str, snapshot: dict[str, Any] | None = None) -> None:
         if snapshot is None:
-            with self._lock:
-                snapshot = self._snapshot_locked()
+            with self._lock: snapshot = self._snapshot_locked()
         try:
             self._event_queue.put_nowait((event_type, snapshot))
-        except queue.Full:
-            pass
+        except queue.Full: pass
 
     def _event_dispatcher(self) -> None:
         while True:
             item = self._event_queue.get()
-            if item is _DISPATCH_STOP:
-                return
+            if item is _DISPATCH_STOP: return
             event_type, snapshot = item
-            with self._lock:
-                listeners = list(self._listeners)
+            with self._lock: listeners = list(self._listeners)
             for cb in listeners:
                 try:
                     cb(event_type, snapshot)
-                except Exception:
-                    pass
-
+                except Exception: pass
     @staticmethod
     def _build_signal_path(
         resolved: Path,
@@ -552,15 +517,10 @@ class AudioPlayer:
             q_len = len(self._queue)
             idx = self._queue_index
             cur_file = self._current_file
-
-            if mode == "repeat_one" and cur_file:
-                return idx, cur_file, False, idx
-            if q_len == 0:
-                return None, None, False, idx
-
+            if mode == "repeat_one" and cur_file: return idx, cur_file, False, idx
+            if q_len == 0: return None, None, False, idx
             if mode == "shuffle":
-                if q_len == 1:
-                    next_idx = 0
+                if q_len == 1: next_idx = 0
                 elif self._pending_shuffle_next is not None and self._pending_shuffle_next[0] == idx:
                     next_idx = self._pending_shuffle_next[1]
                     if not (0 <= next_idx < q_len):
@@ -572,36 +532,27 @@ class AudioPlayer:
                     next_idx = random.choice(choices)
                     self._pending_shuffle_next = (idx, next_idx)
                 return next_idx, self._queue[next_idx], True, idx
-
             if mode == "repeat_all":
                 next_idx = (idx + 1) % q_len
                 return next_idx, self._queue[next_idx], False, idx
-
-            # order
             next_idx = idx + 1
-            if 0 <= next_idx < q_len:
-                return next_idx, self._queue[next_idx], False, idx
+            if 0 <= next_idx < q_len: return next_idx, self._queue[next_idx], False, idx
             return None, None, False, idx
 
     def _load_config(self) -> None:
-        if not self.state_path.exists():
-            return
+        if not self.state_path.exists(): return
         migrated = False
         try:
             data = json.loads(self.state_path.read_text(encoding="utf-8"))
             if isinstance(data, dict):
                 for key in _DEFAULT_CONFIG:
-                    if key in data:
-                        self._config[key] = data[key]
-                # One-time migration from pre-P0 config to Bit-Perfect defaults
+                    if key in data: self._config[key] = data[key]
                 if "auto_switch_rate" not in data:
                     self._config["resample_enabled"] = False
                     self._config["auto_switch_rate"] = True
                     self._config["gapless_enabled"] = True
                     migrated = True
-                # Validate ranges
-                if self._config["play_mode"] not in VALID_PLAY_MODES:
-                    self._config["play_mode"] = "order"
+                if self._config["play_mode"] not in VALID_PLAY_MODES: self._config["play_mode"] = "order"
                 self._config["volume"] = float(min(1.0, max(0.0, float(self._config["volume"]))))
                 self._config["muted"] = bool(self._config["muted"])
                 self._config["resample_enabled"] = bool(self._config["resample_enabled"])
@@ -612,38 +563,99 @@ class AudioPlayer:
                 self._config["replaygain_mode"] = rg_mode if rg_mode in VALID_REPLAYGAIN_MODES else "off"
                 self._config["eq_enabled"] = bool(self._config.get("eq_enabled", False))
                 raw_eq = self._config.get("eq_gains")
-                if isinstance(raw_eq, list) and len(raw_eq) == 10:
-                    self._config["eq_gains"] = [round(max(-12.0, min(12.0, float(x))), 2) for x in raw_eq]
-                else:
-                    self._config["eq_gains"] = [0.0] * 10
+                if isinstance(raw_eq, list) and len(raw_eq) == 10: self._config["eq_gains"] = [round(max(-12.0, min(12.0, float(x))), 2) for x in raw_eq]
+                else: self._config["eq_gains"] = [0.0] * 10
                 self._config["eq_preamp_db"] = round(max(-12.0, min(12.0, float(self._config.get("eq_preamp_db") or 0.0))), 2)
                 self._config["target_sample_rate"] = int(self._config["target_sample_rate"] or 96000)
                 self._config["buffer_ms"] = int(min(2000, max(50, int(self._config["buffer_ms"] or 474))))
-        except Exception:
-            pass
-        if migrated:
-            self._save_config()
+        except Exception: pass
+        if migrated: self._save_config()
 
     def _save_config(self) -> None:
-        with self._lock:
-            payload = dict(self._config)
+        with self._lock: payload = dict(self._config)
         try:
             self.state_path.parent.mkdir(parents=True, exist_ok=True)
             tmp = self.state_path.with_suffix(".json.tmp")
             tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
             os.replace(tmp, self.state_path)
-        except OSError:
-            pass
+        except OSError: pass
+
+    def save_playback_state(self) -> None:
+        """Persist the current queue + current track so it can be restored on next launch."""
+        with self._lock:
+            payload = {
+                "queue": list(self._queue),
+                "queue_index": self._queue_index,
+                "current_file": self._current_file,
+                "play_mode": self._config["play_mode"],
+                "position": round(max(0.0, self._last_position), 2),
+            }
+        try:
+            self.state_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.state_path.with_suffix(".playback.json.tmp")
+            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp, self.state_path.with_suffix(".playback.json"))
+        except OSError: pass
+
+    def load_playback_state(self) -> dict[str, Any] | None:
+        """Load the persisted queue + current track (if any). Does NOT auto-play."""
+        path = self.state_path.with_suffix(".playback.json")
+        try:
+            if not path.exists(): return None
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict): return None
+            queue_files = data.get("queue")
+            if not isinstance(queue_files, list) or not queue_files: return None
+            return {
+                "queue": [str(f) for f in queue_files if f],
+                "queue_index": int(data.get("queue_index", -1)),
+                "current_file": data.get("current_file"),
+                "play_mode": data.get("play_mode"),
+                "position": float(data.get("position") or 0.0),
+            }
+        except Exception: return None
+
+    def _restore_saved_playback(self) -> None:
+        """At startup, load the saved queue/track into the player (without playing)
+        so get_state() reflects it immediately — SSE/poll then stay consistent."""
+        saved = self.load_playback_state()
+        if not saved: return
+        with self._lock:
+            self._queue = list(saved["queue"])
+            idx = saved.get("queue_index", -1)
+            if not (0 <= idx < len(self._queue)): idx = 0
+            self._queue_index = idx
+            cur = saved.get("current_file")
+            # 只恢复真实存在的文件
+            if cur:
+                try:
+                    resolved = (self.music_dir / cur)
+                    if resolved.is_file(): self._current_file = cur
+                except Exception: pass
+            pm = saved.get("play_mode")
+            if pm in VALID_PLAY_MODES: self._config["play_mode"] = pm
+        # 读取当前曲目元数据，让前端能显示标题/歌手
+        if self._current_file:
+            try:
+                resolved, _ = self._resolve_file(self._current_file)
+                meta = read_tags(resolved)
+                meta["file"] = self._current_file
+                self._current_meta = meta
+                self._duration = float(meta.get("duration") or 0.0)
+            except Exception: pass
 
     def _resolve_file(self, rel_or_abs: str) -> tuple[Path, str]:
         base = self.music_dir.resolve()
         raw = Path(rel_or_abs)
-        cand = raw if raw.is_absolute() else (base / raw)
-        resolved = cand.resolve()
-        if not resolved.is_relative_to(base):
-            raise ValueError("文件路径超出音乐目录范围")
-        if not resolved.exists() or not resolved.is_file():
-            raise FileNotFoundError(f"文件不存在: {rel_or_abs}")
+        if raw.is_absolute():
+            resolved = raw.resolve()
+            if not resolved.exists() or not resolved.is_file(): raise FileNotFoundError(f"文件不存在: {rel_or_abs}")
+            if resolved.is_relative_to(base): return resolved, str(resolved.relative_to(base))
+            if resolved.suffix.lower() not in AUDIO_EXTS: raise ValueError(f"不支持的音频文件格式: {resolved.suffix}")
+            return resolved, str(resolved)
+        resolved = (base / raw).resolve()
+        if not resolved.is_relative_to(base): raise ValueError("文件路径超出音乐目录范围")
+        if not resolved.exists() or not resolved.is_file(): raise FileNotFoundError(f"文件不存在: {rel_or_abs}")
         rel = str(resolved.relative_to(base))
         return resolved, rel
 
@@ -652,32 +664,288 @@ class AudioPlayer:
         old_event = self._stop_event
         old_event.set()
         self._stop_event = threading.Event()
+        self._feeder_gen = -1
+        self._feeder_queue = None
+        self._feeder_eof_event = None
+        self._feeder_rate = 0
         old_stream = self._active_stream
-        self._active_stream = None
         old_thread = self._active_thread
         self._active_thread = None
         return old_event, old_stream, old_thread
 
-    def _cleanup_resources(
-        self,
-        old_stream: sd.OutputStream | None,
-        old_thread: threading.Thread | None,
-        join_timeout: float = 3.0,
-    ) -> None:
-        # Never call Pa_AbortStream / Pa_CloseStream from another thread:
-        # the owning _playback_worker thread closes its stream in finally:.
-        # Calling close() from both threads causes a double-free heap corruption.
+    def _cleanup_resources(self, old_stream: sd.OutputStream | None, old_thread: threading.Thread | None, join_timeout: float = 3.0,) -> None:
         del old_stream
-        if old_thread is not None and old_thread is not threading.current_thread():
-            old_thread.join(timeout=join_timeout)
+        if old_thread is not None and old_thread is not threading.current_thread(): old_thread.join(timeout=join_timeout)
+
+    def _close_output_stream_locked(self) -> None:
+        stream = self._out_stream
+        writer_thread = self._writer_thread
+        closing_ev = self._stream_closing_ev
+        silenced_ev = self._stream_silenced_ev
+        hog_dev = self._hog_acquired_dev
+        self._out_stream = None
+        self._writer_thread = None
+        self._stream_key = None
+        self._stream_closing_ev = None
+        self._stream_silenced_ev = None
+        self._hog_acquired_dev = None
+        if stream is not None:
+            if closing_ev is not None: closing_ev.set()
+            if silenced_ev is not None: silenced_ev.wait(timeout=0.35)
+            if writer_thread is not None and writer_thread is not threading.current_thread():
+                writer_thread.join(timeout=0.5)
+            try:
+                stream.stop()
+            except Exception:
+                try:
+                    stream.abort()
+                except Exception: pass
+            try:
+                stream.close()
+            except Exception: pass
+            with self._lock:
+                if self._active_stream is stream: self._active_stream = None
+        if hog_dev is not None:
+            try:
+                coreaudio.set_device_hog_mode(hog_dev, False)
+            except Exception: pass
+
+    def _close_output_stream(self) -> None:
+        with self._stream_lock: self._close_output_stream_locked()
+
+    def _ensure_output_stream(self, device_index: int | None, actual_rate: int, buffer_ms: int, exclusive_dev: str | None,) -> bool:
+        desired_key = (device_index, actual_rate, buffer_ms, exclusive_dev)
+        with self._stream_lock:
+            existing = self._out_stream
+            writer = self._writer_thread
+            if (
+                existing is not None
+                and self._stream_key == desired_key
+                and getattr(existing, "active", True)
+                and writer is not None
+                and writer.is_alive()
+            ):
+                return True
+            self._close_output_stream_locked()
+            hog_acquired_dev: str | None = None
+            if exclusive_dev:
+                ok_hog, _hog_status = coreaudio.set_device_hog_mode(exclusive_dev, True)
+                if ok_hog:
+                    hog_acquired_dev = exclusive_dev
+                    self._hog_acquired_dev = hog_acquired_dev
+            closing_ev = threading.Event()
+            silenced_ev = threading.Event()
+            fade_frames = max(64, int(round(actual_rate * _FADE_MS / 1000.0)))
+            fade_step = 1.0 / float(fade_frames)
+            frames = _OUTPUT_BLOCKSIZE
+            outdata = np.zeros((frames, 2), dtype=np.float32)
+            cb_gen = -1
+            cb_queue: queue.Queue[Any] | None = None
+            cb_eof_event: threading.Event | None = None
+            cb_buf = np.zeros((0, 2), dtype=np.float32)
+            cb_pos = 0
+            cb_eof = False
+            cb_fade_gain = 0.0
+            cb_vol: float | None = None
+            last_sample = np.zeros(2, dtype=np.float32)
+            silent_blocks_after_close = 0
+
+            def _tail_decay(filled: int) -> None:
+                nonlocal last_sample
+                rem = frames - filled
+                if rem <= 0: return
+                if np.any(np.abs(last_sample) > 1e-5):
+                    decay_n = min(rem, 128)
+                    weights = np.linspace(1.0, 0.0, decay_n + 1, dtype=np.float32)[1:]
+                    outdata[filled : filled + decay_n] = weights[:, None] * last_sample[None, :]
+                    if decay_n < rem: outdata[filled + decay_n :].fill(0.0)
+                else: outdata[filled:].fill(0.0)
+                last_sample.fill(0.0)
+
+            def _fill_block() -> bool:
+                nonlocal cb_gen, cb_queue, cb_eof_event, cb_buf, cb_pos, cb_eof
+                nonlocal cb_fade_gain, cb_vol, last_sample, silent_blocks_after_close
+                with self._lock:
+                    cur_gen = self._gen
+                    is_paused = self._status == "paused"
+                    is_stopped = self._status == "stopped"
+                    target_vol = (0.0 if self._config["muted"] else (1.0 if hog_acquired_dev is not None else float(self._config["volume"])))
+                    feeder_gen = self._feeder_gen
+                    feeder_queue = self._feeder_queue
+                    feeder_eof_event = self._feeder_eof_event
+                if cb_vol is None: cb_vol = target_vol
+                need_close = closing_ev.is_set()
+                need_switch = cb_gen != -1 and cur_gen != cb_gen
+                need_fade_out = need_close or is_stopped or is_paused or need_switch
+                filled = 0
+                if need_fade_out:
+                    if cb_fade_gain > 1e-6:
+                        while filled < frames and cb_fade_gain > 1e-6:
+                            if cb_pos < len(cb_buf):
+                                take = min(frames - filled, len(cb_buf) - cb_pos)
+                                raw = cb_buf[cb_pos : cb_pos + take]
+                                out_slice = outdata[filled : filled + take]
+                                cb_fade_gain = _apply_gain_ramp_into(raw, out_slice, cb_fade_gain, 0.0, fade_step)
+                                if abs(cb_vol - 1.0) > 1e-6:
+                                    np.multiply(out_slice, np.float32(cb_vol), out=out_slice)
+                                np.copyto(last_sample, out_slice[-1])
+                                cb_pos += take
+                                filled += take
+                            else:
+                                decay_n = min(frames - filled, max(1, int(math.ceil(cb_fade_gain / fade_step))),)
+                                weights = np.linspace(1.0, 0.0, decay_n + 1, dtype=np.float32)[1:]
+                                outdata[filled : filled + decay_n] = weights[:, None] * last_sample[None, :]
+                                filled += decay_n
+                                cb_fade_gain = 0.0
+                                last_sample.fill(0.0)
+                                break
+                    if cb_fade_gain > 1e-6:
+                        if filled < frames: outdata[filled:].fill(0.0)
+                        return False
+                    cb_fade_gain = 0.0
+                    last_sample.fill(0.0)
+                    if need_close:
+                        if filled < frames: outdata[filled:].fill(0.0)
+                        silent_blocks_after_close += 1
+                        return silent_blocks_after_close >= 1
+                    if need_switch or is_stopped:
+                        cb_buf = np.zeros((0, 2), dtype=np.float32)
+                        cb_pos = 0
+                        cb_queue = None
+                        cb_eof_event = None
+                        cb_eof = False
+                        cb_gen = -1
+                        if not is_stopped and not is_paused and feeder_gen == cur_gen and feeder_queue is not None:
+                            cb_gen = feeder_gen
+                            cb_queue = feeder_queue
+                            cb_eof_event = feeder_eof_event
+                            cb_vol = target_vol
+                        else:
+                            if filled < frames: outdata[filled:].fill(0.0)
+                            return False
+                    elif is_paused:
+                        if filled < frames: outdata[filled:].fill(0.0)
+                        return False
+                if cb_gen != cur_gen:
+                    if feeder_gen == cur_gen and feeder_queue is not None:
+                        cb_gen = feeder_gen
+                        cb_queue = feeder_queue
+                        cb_eof_event = feeder_eof_event
+                        cb_buf = np.zeros((0, 2), dtype=np.float32)
+                        cb_pos = 0
+                        cb_eof = False
+                        cb_fade_gain = 0.0
+                        cb_vol = target_vol
+                    else:
+                        if filled < frames: outdata[filled:].fill(0.0)
+                        return False
+                played_now = 0
+                while filled < frames:
+                    if cb_pos < len(cb_buf):
+                        take = min(frames - filled, len(cb_buf) - cb_pos)
+                        raw = cb_buf[cb_pos : cb_pos + take]
+                        out_slice = outdata[filled : filled + take]
+                        cb_fade_gain = _apply_gain_ramp_into(raw, out_slice, cb_fade_gain, 1.0, fade_step)
+                        cb_vol = _apply_gain_ramp_into(out_slice, out_slice, cb_vol, target_vol, fade_step)
+                        np.copyto(last_sample, out_slice[-1])
+                        cb_pos += take
+                        filled += take
+                        played_now += take
+                        continue
+                    if cb_eof:
+                        _tail_decay(filled)
+                        break
+                    if cb_queue is None:
+                        _tail_decay(filled)
+                        break
+                    try:
+                        item = cb_queue.get_nowait()
+                    except queue.Empty:
+                        try:
+                            item = cb_queue.get(timeout=0.005)
+                        except queue.Empty:
+                            with self._lock: self._queue_underruns += 1
+                            _tail_decay(filled)
+                            cb_fade_gain = 0.0
+                            break
+                    if isinstance(item, _TrackBoundary):
+                        boundary_snap: dict[str, Any] | None = None
+                        with self._lock:
+                            if cb_gen == self._gen:
+                                if item.push_history and item.prev_queue_index >= 0: self._shuffle_history.append(item.prev_queue_index)
+                                self._current_file = item.rel_path
+                                self._current_meta = dict(item.meta)
+                                self._queue_index = item.queue_index
+                                self._duration = item.duration
+                                self._source_rate = item.src_rate
+                                self._source_bits = item.src_bits
+                                self._bit_perfect = item.bit_perfect
+                                self._signal_path = dict(item.signal_path)
+                                self._start_offset = 0.0
+                                self._played_frames = 0
+                                self._last_position = 0.0
+                                self._pending_shuffle_next = None
+                                boundary_snap = self._snapshot_locked()
+                        if boundary_snap is not None: self._emit_event("track_changed", boundary_snap)
+                        continue
+                    if item is _EOF_SENTINEL:
+                        cb_eof = True
+                        if cb_eof_event is not None: cb_eof_event.set()
+                        _tail_decay(filled)
+                        break
+                    cb_buf = item
+                    cb_pos = 0
+                if played_now > 0:
+                    with self._lock:
+                        if cb_gen == self._gen:
+                            self._played_frames += played_now
+                            self._last_position = self._start_offset + (self._played_frames / float(actual_rate))
+                return False
+
+            stream = sd.OutputStream(
+                samplerate=actual_rate,
+                channels=2,
+                dtype="float32",
+                device=device_index,
+                blocksize=_OUTPUT_BLOCKSIZE,
+                latency=buffer_ms / 1000.0,
+            )
+            stream.start()
+
+            def _writer_loop() -> None:
+                try:
+                    while True:
+                        should_exit = _fill_block()
+                        underflowed = stream.write(outdata)
+                        if underflowed:
+                            with self._lock: self._stream_underruns += 1
+                        if should_exit:
+                            silenced_ev.set()
+                            return
+                except Exception:
+                    pass
+                finally:
+                    silenced_ev.set()
+
+            writer_thread = threading.Thread(
+                target=_writer_loop,
+                daemon=True,
+                name=f"audio-output-writer-{actual_rate}",
+            )
+            writer_thread.start()
+            self._out_stream = stream
+            self._writer_thread = writer_thread
+            self._stream_key = desired_key
+            self._stream_closing_ev = closing_ev
+            self._stream_silenced_ev = silenced_ev
+            with self._lock: self._active_stream = stream
+            return True
 
     def _start_generation(self, resolved: Path, rel_path: str, start_sec: float = 0.0, auto_play: bool = True) -> None:
         try:
             meta = read_tags(resolved)
-        except Exception:
-            meta = {"file": rel_path, "ext": resolved.suffix.lower(), "title": resolved.stem, "artist": "", "album": ""}
+        except Exception: meta = {"file": rel_path, "ext": resolved.suffix.lower(), "title": resolved.stem, "artist": "", "album": ""}
         meta["file"] = rel_path
-
         with self._lock:
             _old_ev, old_stream, old_thread = self._cancel_active_locked()
             gen = self._gen
@@ -695,105 +963,117 @@ class AudioPlayer:
             self._pending_shuffle_next = None
             cfg = dict(self._config)
             snap = self._snapshot_locked()
-
         self._cleanup_resources(old_stream, old_thread)
         self._emit_event("track_changed", snap)
-
-        t = threading.Thread(
-            target=self._playback_worker,
-            args=(gen, stop_ev, resolved, self._start_offset, cfg),
-            daemon=True,
-            name=f"audio-gen-{gen}",
-        )
+        t = threading.Thread(target=self._playback_worker, args=(gen, stop_ev, resolved, self._start_offset, cfg), daemon=True, name=f"audio-gen-{gen}",)
         with self._lock:
-            if gen != self._gen:
-                return
+            if gen != self._gen: return
             self._active_thread = t
         t.start()
 
-    def _playback_worker(
-        self,
-        gen: int,
-        stop_ev: threading.Event,
-        resolved: Path,
-        start_sec: float,
-        cfg: dict[str, Any],
-    ) -> None:
+    def _playback_worker(self, gen: int, stop_ev: threading.Event, resolved: Path, start_sec: float, cfg: dict[str, Any],) -> None:
         container: av.container.InputContainer | None = None
-        stream: sd.OutputStream | None = None
         resampler: av.AudioResampler | None = None
         eq_graph: EqualizerGraph | None = None
-        hog_acquired_dev: str | None = None
-        pcm_queue: queue.Queue[Any] = queue.Queue(maxsize=32)
+        pcm_queue: queue.Queue[Any] = queue.Queue(maxsize=_PCM_QUEUE_MAXSIZE)
         eof_event = threading.Event()
         decode_done = threading.Event()
-
+        should_close_on_error = False
+        should_skip_on_error = False
+        error_snap: dict[str, Any] | None = None
         try:
             container = av.open(str(resolved))
             audio_stream = next((s for s in container.streams if s.type == "audio"), None)
-            if audio_stream is None:
-                raise ValueError("未找到可用音频流")
+            if audio_stream is None: raise ValueError("未找到可用音频流")
             try:
                 audio_stream.codec_context.thread_count = 1
-            except Exception:
-                pass
-
+            except Exception: pass
             src_rate = int(audio_stream.rate or 44100)
             dur = 0.0
-            if container.duration:
-                dur = float(container.duration) / float(av.time_base)
-            elif audio_stream.duration and audio_stream.time_base:
-                dur = float(audio_stream.duration * audio_stream.time_base)
-
-            device_index, device_info = _resolve_device_index(cfg.get("device_name"), allow_refresh=True)
-            if device_index is None:
-                raise RuntimeError("未检测到可用的 CoreAudio 输出设备")
-
+            if container.duration: dur = float(container.duration) / float(av.time_base)
+            elif audio_stream.duration and audio_stream.time_base: dur = float(audio_stream.duration * audio_stream.time_base)
+            device_index, device_info = _resolve_device_index(cfg.get("device_name"), allow_refresh=False)
+            requested_name = (cfg.get("device_name") or "").strip() or None
+            if requested_name is None:
+                live_devs = _list_coreaudio_devices_live()
+                if live_devs: requested_name = next((d["name"] for d in live_devs if d.get("is_default")), None)
+            needs_refresh = device_index is None or (bool(requested_name) and (device_info is None or device_info.get("name") != requested_name))
+            if needs_refresh:
+                self._close_output_stream()
+                device_index, device_info = _resolve_device_index(cfg.get("device_name"), allow_refresh=True)
+            if device_index is None: raise RuntimeError("未检测到可用的 CoreAudio 输出设备")
             is_dsf = resolved.suffix.lower() == ".dsf"
             desired_rate = int(cfg["target_sample_rate"]) if cfg.get("resample_enabled") else src_rate
             if cfg.get("auto_switch_rate", True) and not is_dsf and desired_rate <= 192000:
                 target_dev_name = device_info["name"] if device_info else cfg.get("device_name")
-                _ok, _hw_rate, switch_status = coreaudio.set_device_sample_rate(target_dev_name, desired_rate)
-                if switch_status == "switched":
-                    _refresh_portaudio()
-                    new_idx, new_info = _resolve_device_index(cfg.get("device_name"), allow_refresh=False)
-                    if new_idx is not None:
-                        device_index, device_info = new_idx, new_info
-
+                dev_id = coreaudio.find_coreaudio_device_id(target_dev_name)
+                cur_hw_rate = coreaudio.get_device_sample_rate(dev_id) if dev_id is not None else None
+                if cur_hw_rate is None or abs(cur_hw_rate - desired_rate) > 1.0:
+                    self._close_output_stream()
+                    _ok, _hw_rate, switch_status = coreaudio.set_device_sample_rate(target_dev_name, desired_rate)
+                    if switch_status == "switched":
+                        _refresh_portaudio()
+                        new_idx, new_info = _resolve_device_index(cfg.get("device_name"), allow_refresh=False)
+                        if new_idx is not None: device_index, device_info = new_idx, new_info
             actual_rate = _pick_supported_samplerate(device_index, device_info, desired_rate)
             buffer_ms = int(min(2000, max(50, int(cfg.get("buffer_ms") or 474))))
             active_dev_name = device_info["name"] if device_info else None
-
-            if cfg.get("exclusive_mode", False):
-                ok_hog, _hog_status = coreaudio.set_device_hog_mode(active_dev_name, True)
-                if ok_hog:
-                    hog_acquired_dev = active_dev_name
-
-            eq_graph = (
-                EqualizerGraph(
-                    actual_rate,
-                    cfg.get("eq_gains") or [0.0] * 10,
-                    float(cfg.get("eq_preamp_db") or 0.0),
-                )
-                if cfg.get("eq_enabled", False)
-                else None
-            )
+            exclusive_dev = active_dev_name if cfg.get("exclusive_mode", False) else None
+            eq_graph = (EqualizerGraph(actual_rate, cfg.get("eq_gains") or [0.0] * 10, float(cfg.get("eq_preamp_db") or 0.0),) if cfg.get("eq_enabled", False) else None)
             rg_mode = str(cfg.get("replaygain_mode") or "off")
             rg_db = read_replaygain_db(resolved, rg_mode) if rg_mode != "off" else None
             rg_linear = db_to_linear(rg_db) if rg_db is not None else None
             dsp_active = bool((eq_graph is not None and eq_graph.is_active) or rg_db is not None)
-            bit_perfect = (
-                (not cfg.get("resample_enabled"))
-                and (actual_rate == src_rate)
-                and (not is_dsf)
-                and (not dsp_active)
-            )
+            bit_perfect = ((not cfg.get("resample_enabled")) and (actual_rate == src_rate) and (not is_dsf) and (not dsp_active))
+            resampler = av.AudioResampler(format="flt", layout="stereo", rate=actual_rate)
+            seek_target = max(0.0, float(start_sec))
+            use_skip = False
+            if seek_target > 0:
+                if not is_dsf:
+                    try:
+                        container.seek(int(seek_target * av.time_base))
+                        seek_target = 0.0
+                    except Exception: use_skip = True
+                else: use_skip = True
 
+            def _put_chunk(chunk: Any) -> bool:
+                while not stop_ev.is_set():
+                    try:
+                        pcm_queue.put(chunk, timeout=0.05)
+                        return True
+                    except queue.Full: continue
+                return False
+            decoder_iter = _iter_decoded_frames(container, audio_stream)
+            prebuffered = 0
+            first_track_eof = False
+            while not stop_ev.is_set() and prebuffered < _PREBUFFER_CHUNKS:
+                try:
+                    frame = next(decoder_iter)
+                except StopIteration:
+                    first_track_eof = True
+                    break
+                if use_skip and seek_target > 0:
+                    pts_sec = float(frame.pts * frame.time_base) if (frame.pts is not None and frame.time_base) else 0.0
+                    frame_dur = (frame.samples / float(frame.sample_rate or src_rate)) if frame.samples else 0.0
+                    if pts_sec + frame_dur < seek_target: continue
+                    use_skip = False
+                frame.pts = None
+                resampled = resampler.resample(frame)
+                if not resampled: continue
+                for rframe in resampled:
+                    arr = _frame_to_stereo_float32(rframe)
+                    if arr.size > 0:
+                        if eq_graph is not None and eq_graph.is_active: arr = eq_graph.process(arr)
+                        if rg_linear is not None and arr.size > 0: arr = apply_gain_soft_clip(arr, rg_linear)
+                        if arr.size > 0 and _put_chunk(arr): prebuffered += 1
+            if stop_ev.is_set(): return
             with self._lock:
-                if gen != self._gen:
-                    return
-                if dur > 0:
-                    self._duration = dur
+                if gen != self._gen: return
+            self._ensure_output_stream(device_index, actual_rate, buffer_ms, exclusive_dev)
+            with self._stream_lock: hog_active = self._hog_acquired_dev is not None
+            with self._lock:
+                if gen != self._gen: return
+                if dur > 0: self._duration = dur
                 self._source_rate = src_rate
                 self._actual_output_rate = actual_rate
                 self._active_device_name = active_dev_name
@@ -807,184 +1087,46 @@ class AudioPlayer:
                     active_dev_name,
                     bit_perfect,
                     is_dsf,
-                    exclusive_mode=bool(hog_acquired_dev),
+                    exclusive_mode=hog_active,
                     eq_enabled=bool(eq_graph is not None and eq_graph.is_active),
                     replaygain_db=rg_db,
                 )
+                self._feeder_gen = gen
+                self._feeder_queue = pcm_queue
+                self._feeder_eof_event = eof_event
+                self._feeder_rate = actual_rate
+                self._consecutive_track_errors = 0
                 ready_snap = self._snapshot_locked()
             self._emit_event("playback_ready", ready_snap)
-
-            resampler = av.AudioResampler(format="flt", layout="stereo", rate=actual_rate)
-            seek_target = max(0.0, float(start_sec))
-            use_skip = False
-            if seek_target > 0:
-                if not is_dsf:
-                    try:
-                        container.seek(int(seek_target * av.time_base))
-                        seek_target = 0.0
-                    except Exception:
-                        use_skip = True
-                else:
-                    use_skip = True
-
-            # Mutable callback state (kept local; reads vol/muted/status cleanly)
-            cb_buf = np.zeros((0, 2), dtype=np.float32)
-            cb_pos = 0
-            cb_eof = False
-
-            def _audio_callback(outdata: np.ndarray, frames: int, _time_info: Any, _status: Any) -> None:
-                nonlocal cb_buf, cb_pos, cb_eof
-                if stop_ev.is_set():
-                    outdata.fill(0)
-                    raise sd.CallbackStop()
-
-                with self._lock:
-                    if gen != self._gen:
-                        outdata.fill(0)
-                        raise sd.CallbackStop()
-                    is_paused = self._status == "paused"
-                    vol = (
-                        0.0
-                        if self._config["muted"]
-                        else (1.0 if hog_acquired_dev is not None else float(self._config["volume"]))
-                    )
-
-                if is_paused:
-                    outdata.fill(0)
-                    return
-
-                filled = 0
-                while filled < frames:
-                    if cb_pos < len(cb_buf):
-                        take = min(frames - filled, len(cb_buf) - cb_pos)
-                        outdata[filled : filled + take] = cb_buf[cb_pos : cb_pos + take] * vol
-                        cb_pos += take
-                        filled += take
-                        continue
-
-                    if cb_eof:
-                        outdata[filled:] = 0
-                        eof_event.set()
-                        raise sd.CallbackStop()
-
-                    try:
-                        item = pcm_queue.get_nowait()
-                    except queue.Empty:
-                        outdata[filled:] = 0
-                        break
-
-                    if isinstance(item, _TrackBoundary):
-                        boundary_snap: dict[str, Any] | None = None
-                        with self._lock:
-                            if gen == self._gen:
-                                if item.push_history and item.prev_queue_index >= 0:
-                                    self._shuffle_history.append(item.prev_queue_index)
-                                self._current_file = item.rel_path
-                                self._current_meta = dict(item.meta)
-                                self._queue_index = item.queue_index
-                                self._duration = item.duration
-                                self._source_rate = item.src_rate
-                                self._source_bits = item.src_bits
-                                self._bit_perfect = item.bit_perfect
-                                self._signal_path = dict(item.signal_path)
-                                self._start_offset = 0.0
-                                self._played_frames = 0
-                                self._last_position = 0.0
-                                self._pending_shuffle_next = None
-                                boundary_snap = self._snapshot_locked()
-                        if boundary_snap is not None:
-                            self._emit_event("track_changed", boundary_snap)
-                        continue
-
-                    if item is _EOF_SENTINEL:
-                        cb_eof = True
-                        if filled == 0:
-                            outdata[:] = 0
-                            eof_event.set()
-                            raise sd.CallbackStop()
-                        outdata[filled:] = 0
-                        eof_event.set()
-                        raise sd.CallbackStop()
-
-                    cb_buf = item
-                    cb_pos = 0
-
-                if filled > 0:
-                    with self._lock:
-                        if gen == self._gen:
-                            self._played_frames += filled
-                            self._last_position = self._start_offset + (self._played_frames / float(actual_rate))
-
-            stream = sd.OutputStream(
-                samplerate=actual_rate,
-                channels=2,
-                dtype="float32",
-                device=device_index,
-                blocksize=2048,
-                latency=buffer_ms / 1000.0,
-                callback=_audio_callback,
-            )
-
-            with self._lock:
-                if gen != self._gen:
-                    return
-                self._active_stream = stream
-
-            stream.start()
-
-            def _put_chunk(chunk: Any) -> bool:
-                while not stop_ev.is_set():
-                    try:
-                        pcm_queue.put(chunk, timeout=0.05)
-                        return True
-                    except queue.Full:
-                        continue
-                return False
-
-            # Decode loop (supports seamless gapless chaining when output rate matches)
             while not stop_ev.is_set():
-                for frame in container.decode(audio_stream):
-                    if stop_ev.is_set():
-                        break
-                    if use_skip and seek_target > 0:
-                        pts_sec = float(frame.pts * frame.time_base) if (frame.pts is not None and frame.time_base) else 0.0
-                        frame_dur = (frame.samples / float(frame.sample_rate or src_rate)) if frame.samples else 0.0
-                        if pts_sec + frame_dur < seek_target:
-                            continue
-                        use_skip = False
-                    frame.pts = None
-                    resampled = resampler.resample(frame)
-                    if not resampled:
-                        continue
-                    for rframe in resampled:
-                        arr = _frame_to_stereo_float32(rframe)
-                        if arr.size > 0:
-                            if eq_graph is not None and eq_graph.is_active:
-                                arr = eq_graph.process(arr)
-                            if rg_linear is not None and arr.size > 0:
-                                arr = apply_gain_soft_clip(arr, rg_linear)
-                            if arr.size > 0 and not _put_chunk(arr):
-                                break
-
-                if stop_ev.is_set():
-                    break
-
+                if not first_track_eof:
+                    for frame in decoder_iter:
+                        if stop_ev.is_set(): break
+                        if use_skip and seek_target > 0:
+                            pts_sec = float(frame.pts * frame.time_base) if (frame.pts is not None and frame.time_base) else 0.0
+                            frame_dur = (frame.samples / float(frame.sample_rate or src_rate)) if frame.samples else 0.0
+                            if pts_sec + frame_dur < seek_target: continue
+                            use_skip = False
+                        frame.pts = None
+                        resampled = resampler.resample(frame)
+                        if not resampled: continue
+                        for rframe in resampled:
+                            arr = _frame_to_stereo_float32(rframe)
+                            if arr.size > 0:
+                                if eq_graph is not None and eq_graph.is_active: arr = eq_graph.process(arr)
+                                if rg_linear is not None and arr.size > 0: arr = apply_gain_soft_clip(arr, rg_linear)
+                                if arr.size > 0 and not _put_chunk(arr): break
+                first_track_eof = False
+                if stop_ev.is_set(): break
                 flushed = resampler.resample(None)
                 if flushed:
                     for rframe in flushed:
                         arr = _frame_to_stereo_float32(rframe)
                         if arr.size > 0:
-                            if eq_graph is not None and eq_graph.is_active:
-                                arr = eq_graph.process(arr)
-                            if rg_linear is not None and arr.size > 0:
-                                arr = apply_gain_soft_clip(arr, rg_linear)
-                            if arr.size > 0 and not _put_chunk(arr):
-                                break
-
-                if stop_ev.is_set():
-                    break
-
-                # Attempt gapless transition to the next track in queue
+                            if eq_graph is not None and eq_graph.is_active: arr = eq_graph.process(arr)
+                            if rg_linear is not None and arr.size > 0: arr = apply_gain_soft_clip(arr, rg_linear)
+                            if arr.size > 0 and not _put_chunk(arr): break
+                if stop_ev.is_set(): break
                 chained = False
                 if cfg.get("gapless_enabled", True):
                     next_idx, next_file, push_hist, prev_idx = self._peek_next_queue_item()
@@ -997,13 +1139,10 @@ class AudioPlayer:
                             if next_stream is not None:
                                 try:
                                     next_stream.codec_context.thread_count = 1
-                                except Exception:
-                                    pass
+                                except Exception: pass
                                 next_src_rate = int(next_stream.rate or 44100)
                                 next_is_dsf = next_resolved.suffix.lower() == ".dsf"
-                                next_desired_rate = (
-                                    int(cfg["target_sample_rate"]) if cfg.get("resample_enabled") else next_src_rate
-                                )
+                                next_desired_rate = (int(cfg["target_sample_rate"]) if cfg.get("resample_enabled") else next_src_rate)
                                 can_chain = (
                                     (bool(cfg.get("resample_enabled")) or (next_desired_rate == actual_rate and not next_is_dsf))
                                     and not (is_dsf and not cfg.get("resample_enabled"))
@@ -1012,28 +1151,15 @@ class AudioPlayer:
                                     try:
                                         next_meta = read_tags(next_resolved)
                                     except Exception:
-                                        next_meta = {
-                                            "file": next_rel,
-                                            "ext": next_resolved.suffix.lower(),
-                                            "title": next_resolved.stem,
-                                            "artist": "",
-                                            "album": "",
-                                        }
+                                        next_meta = {"file": next_rel, "ext": next_resolved.suffix.lower(), "title": next_resolved.stem, "artist": "", "album": "",}
                                     next_meta["file"] = next_rel
                                     next_dur = float(next_meta.get("duration") or 0.0)
-                                    if next_container.duration:
-                                        next_dur = float(next_container.duration) / float(av.time_base)
-                                    elif next_stream.duration and next_stream.time_base:
-                                        next_dur = float(next_stream.duration * next_stream.time_base)
+                                    if next_container.duration: next_dur = float(next_container.duration) / float(av.time_base)
+                                    elif next_stream.duration and next_stream.time_base: next_dur = float(next_stream.duration * next_stream.time_base)
                                     next_bits = int(next_meta.get("bits_per_sample") or 0)
                                     next_rg_db = read_replaygain_db(next_resolved, rg_mode) if rg_mode != "off" else None
                                     next_dsp_active = bool((eq_graph is not None and eq_graph.is_active) or next_rg_db is not None)
-                                    next_bp = (
-                                        (not cfg.get("resample_enabled"))
-                                        and (actual_rate == next_src_rate)
-                                        and (not next_is_dsf)
-                                        and (not next_dsp_active)
-                                    )
+                                    next_bp = ((not cfg.get("resample_enabled")) and (actual_rate == next_src_rate) and (not next_is_dsf) and (not next_dsp_active))
                                     next_sp = self._build_signal_path(
                                         next_resolved,
                                         next_src_rate,
@@ -1042,7 +1168,7 @@ class AudioPlayer:
                                         active_dev_name,
                                         next_bp,
                                         next_is_dsf,
-                                        exclusive_mode=bool(hog_acquired_dev),
+                                        exclusive_mode=hog_active,
                                         eq_enabled=bool(eq_graph is not None and eq_graph.is_active),
                                         replaygain_db=next_rg_db,
                                     )
@@ -1061,8 +1187,7 @@ class AudioPlayer:
                                     if _put_chunk(boundary):
                                         try:
                                             container.close()
-                                        except Exception:
-                                            pass
+                                        except Exception: pass
                                         container = next_container
                                         next_container = None
                                         audio_stream = next_stream
@@ -1071,79 +1196,60 @@ class AudioPlayer:
                                         rg_db = next_rg_db
                                         rg_linear = db_to_linear(next_rg_db) if next_rg_db is not None else None
                                         resampler = av.AudioResampler(format="flt", layout="stereo", rate=actual_rate)
+                                        decoder_iter = _iter_decoded_frames(container, audio_stream)
                                         use_skip = False
                                         seek_target = 0.0
                                         chained = True
-                        except Exception:
-                            pass
+                        except Exception: pass
                         finally:
                             if next_container is not None:
                                 try:
                                     next_container.close()
-                                except Exception:
-                                    pass
-
+                                except Exception: pass
                 if not chained:
                     _put_chunk(_EOF_SENTINEL)
                     break
-
             decode_done.set()
-
-            # Wait for callback EOF or cancellation
             while not stop_ev.is_set() and not eof_event.is_set():
                 time.sleep(0.05)
-
         except Exception as exc:
+            is_device_error = isinstance(exc, sd.PortAudioError) or "CoreAudio" in str(exc)
             with self._lock:
                 if gen == self._gen and not stop_ev.is_set():
-                    self._error = str(exc)
-                    self._status = "stopped"
+                    q_len = len(self._queue)
+                    mode = self._config["play_mode"]
+                    max_skips = min(5, max(0, q_len - 1))
+                    if (not is_device_error and q_len > 1 and mode != "repeat_one" and self._consecutive_track_errors < max_skips):
+                        self._consecutive_track_errors += 1
+                        self._error = str(exc)
+                        should_skip_on_error = True
+                    else:
+                        self._error = str(exc)
+                        self._status = "stopped"
+                        should_close_on_error = True
+                        error_snap = self._snapshot_locked()
         finally:
-            if stream is not None:
-                try:
-                    stream.abort()
-                except Exception:
-                    pass
-                try:
-                    stream.close()
-                except Exception:
-                    pass
             if eq_graph is not None:
                 eq_graph.close()
                 eq_graph = None
-            if hog_acquired_dev is not None:
-                try:
-                    coreaudio.set_device_hog_mode(hog_acquired_dev, False)
-                except Exception:
-                    pass
-                hog_acquired_dev = None
-            if resampler is not None:
-                resampler = None
+            if resampler is not None: resampler = None
             if container is not None:
                 try:
                     container.close()
-                except Exception:
-                    pass
-            with self._lock:
-                if self._active_stream is stream:
-                    self._active_stream = None
-
-        # Auto-advance outside lock and outside PortAudio callback
-        if eof_event.is_set() and not stop_ev.is_set():
-            with self._lock:
-                still_current = gen == self._gen
-            if still_current:
-                self._advance_after_eof(gen)
+                except Exception: pass
+            if should_close_on_error: self._close_output_stream()
+        if error_snap is not None: self._emit_event("state_changed", error_snap)
+        if (eof_event.is_set() or should_skip_on_error) and not stop_ev.is_set():
+            with self._lock: still_current = gen == self._gen
+            if still_current: self._advance_after_eof(gen)
 
     def _advance_after_eof(self, gen: int) -> None:
         with self._lock:
-            if gen != self._gen:
-                return
+            if gen != self._gen: return
             mode = self._config["play_mode"]
             q_len = len(self._queue)
             idx = self._queue_index
             cur_file = self._current_file
-
         if mode == "repeat_one" and cur_file:
             try:
                 resolved, rel = self._resolve_file(cur_file)
@@ -1153,37 +1259,47 @@ class AudioPlayer:
                     self._status = "stopped"
                     self._error = str(exc)
             return
-
         if q_len == 0:
+            stopped_here = False
             with self._lock:
                 if gen == self._gen:
                     self._status = "stopped"
                     self._last_position = 0.0
                     self._played_frames = 0
+                    stopped_here = True
+            if stopped_here: self._close_output_stream()
             return
-
         next_idx: int | None = None
         if mode == "shuffle":
-            if q_len == 1:
-                next_idx = 0
+            if q_len == 1: next_idx = 0
             else:
                 choices = [i for i in range(q_len) if i != idx]
                 next_idx = random.choice(choices)
-        elif mode == "repeat_all":
-            next_idx = (idx + 1) % q_len
+        elif mode == "repeat_all": next_idx = (idx + 1) % q_len
         else:  # order
-            if idx + 1 < q_len:
-                next_idx = idx + 1
-
+            if idx + 1 < q_len: next_idx = idx + 1
         if next_idx is None:
+            stopped_here = False
             with self._lock:
                 if gen == self._gen:
                     self._status = "stopped"
                     self._last_position = 0.0
                     self._played_frames = 0
+                    stopped_here = True
+            if stopped_here: self._close_output_stream()
             return
-
-        self._play_queue_index(next_idx, push_history=(mode == "shuffle"))
+        try:
+            self._play_queue_index(next_idx, push_history=(mode == "shuffle"))
+        except Exception as exc:
+            err_snap: dict[str, Any] | None = None
+            with self._lock:
+                if gen == self._gen:
+                    self._status = "stopped"
+                    self._error = str(exc)
+                    err_snap = self._snapshot_locked()
+            if err_snap is not None:
+                self._close_output_stream()
+                self._emit_event("state_changed", err_snap)
 
     def _play_queue_index(self, target_idx: int, push_history: bool = False) -> dict[str, Any]:
         with self._lock:
@@ -1193,35 +1309,28 @@ class AudioPlayer:
             target_idx = target_idx % len(self._queue)
             if push_history and 0 <= self._queue_index < len(self._queue):
                 self._shuffle_history.append(self._queue_index)
-                if len(self._shuffle_history) > 200:
-                    self._shuffle_history = self._shuffle_history[-200:]
+                if len(self._shuffle_history) > 200: self._shuffle_history = self._shuffle_history[-200:]
             self._queue_index = target_idx
             rel_path = self._queue[target_idx]
         resolved, norm_rel = self._resolve_file(rel_path)
         self._start_generation(resolved, norm_rel, start_sec=0.0, auto_play=True)
         return self.get_state()
 
-    def play(
-        self,
-        rel_path: str,
-        queue_files: list[str] | None = None,
-        queue_index: int | None = None,
-    ) -> dict[str, Any]:
+    def play(self, rel_path: str, queue_files: list[str] | None = None, queue_index: int | None = None,) -> dict[str, Any]:
         resolved, norm_rel = self._resolve_file(rel_path)
         with self._lock:
+            self._consecutive_track_errors = 0
             if queue_files is not None:
                 self._queue = [str(f) for f in queue_files if f]
                 self._shuffle_history.clear()
-                if queue_index is not None and 0 <= int(queue_index) < len(self._queue):
-                    self._queue_index = int(queue_index)
+                if queue_index is not None and 0 <= int(queue_index) < len(self._queue): self._queue_index = int(queue_index)
                 else:
                     try:
                         self._queue_index = self._queue.index(norm_rel)
                     except ValueError:
                         self._queue.insert(0, norm_rel)
                         self._queue_index = 0
-            elif norm_rel in self._queue:
-                self._queue_index = self._queue.index(norm_rel)
+            elif norm_rel in self._queue: self._queue_index = self._queue.index(norm_rel)
             else:
                 self._queue = [norm_rel]
                 self._queue_index = 0
@@ -1230,8 +1339,7 @@ class AudioPlayer:
 
     def pause(self) -> dict[str, Any]:
         with self._lock:
-            if self._status == "playing":
-                self._status = "paused"
+            if self._status == "playing": self._status = "paused"
             snap = self._snapshot_locked()
         self._emit_event("state_changed", snap)
         return snap
@@ -1250,14 +1358,10 @@ class AudioPlayer:
         return self.get_state()
 
     def toggle_pause(self, paused: bool | None = None) -> dict[str, Any]:
-        if paused is True:
-            return self.pause()
-        if paused is False:
-            return self.resume()
-        with self._lock:
-            cur_status = self._status
-        if cur_status == "playing":
-            return self.pause()
+        if paused is True: return self.pause()
+        if paused is False: return self.resume()
+        with self._lock: cur_status = self._status
+        if cur_status == "playing": return self.pause()
         return self.resume()
 
     def stop(self) -> dict[str, Any]:
@@ -1269,6 +1373,7 @@ class AudioPlayer:
             self._last_position = 0.0
             snap = self._snapshot_locked()
         self._cleanup_resources(old_stream, old_thread)
+        self._close_output_stream()
         self._emit_event("state_changed", snap)
         return snap
 
@@ -1277,11 +1382,9 @@ class AudioPlayer:
             cur = self._current_file
             dur = self._duration
             was_paused = self._status == "paused"
-            if not cur:
-                return self._snapshot_locked()
+            if not cur: return self._snapshot_locked()
         target = max(0.0, float(position_sec))
-        if dur > 0:
-            target = min(target, max(0.0, dur - 0.1))
+        if dur > 0: target = min(target, max(0.0, dur - 0.1))
         resolved, norm_rel = self._resolve_file(cur)
         self._start_generation(resolved, norm_rel, start_sec=target, auto_play=not was_paused)
         return self.get_state()
@@ -1291,8 +1394,7 @@ class AudioPlayer:
             q_len = len(self._queue)
             idx = self._queue_index
             mode = self._config["play_mode"]
-        if q_len == 0:
-            return self.get_state()
+        if q_len == 0: return self.get_state()
         if mode == "shuffle" and q_len > 1:
             choices = [i for i in range(q_len) if i != idx]
             return self._play_queue_index(random.choice(choices), push_history=True)
@@ -1305,29 +1407,22 @@ class AudioPlayer:
             pos = self._last_position
             mode = self._config["play_mode"]
             prev_hist = self._shuffle_history.pop() if (mode == "shuffle" and self._shuffle_history) else None
-        if q_len == 0:
-            return self.get_state()
-        if pos > 3.0:
-            return self.seek(0.0)
-        if prev_hist is not None:
-            return self._play_queue_index(prev_hist, push_history=False)
+        if q_len == 0: return self.get_state()
+        if pos > 3.0: return self.seek(0.0)
+        if prev_hist is not None: return self._play_queue_index(prev_hist, push_history=False)
         return self._play_queue_index((idx - 1) % q_len, push_history=False)
 
     def set_volume(self, volume: float | None = None, muted: bool | None = None) -> dict[str, Any]:
         with self._lock:
-            if volume is not None:
-                self._config["volume"] = round(min(1.0, max(0.0, float(volume))), 4)
-            if muted is not None:
-                self._config["muted"] = bool(muted)
+            if volume is not None: self._config["volume"] = round(min(1.0, max(0.0, float(volume))), 4)
+            if muted is not None: self._config["muted"] = bool(muted)
         self._save_config()
         return self.get_state()
 
     def set_mode(self, mode: str) -> dict[str, Any]:
         clean = str(mode or "").strip().lower()
-        if clean not in VALID_PLAY_MODES:
-            raise ValueError(f"不支持的播放模式: {mode}")
-        with self._lock:
-            self._config["play_mode"] = clean
+        if clean not in VALID_PLAY_MODES: raise ValueError(f"不支持的播放模式: {mode}")
+        with self._lock: self._config["play_mode"] = clean
         self._save_config()
         return self.get_state()
 
@@ -1356,8 +1451,7 @@ class AudioPlayer:
                 else:
                     live_devs = _list_coreaudio_devices_live()
                     live_default = next((d["name"] for d in (live_devs or []) if d.get("is_default")), None)
-                    if live_default and self._active_device_name and live_default != self._active_device_name:
-                        changed = True
+                    if live_default and self._active_device_name and live_default != self._active_device_name: changed = True
             elif device_name is not None:
                 val = device_name.strip() or None
                 if val != self._config["device_name"]:
@@ -1385,8 +1479,7 @@ class AudioPlayer:
                     changed = True
             if replaygain_mode is not None:
                 val_rg = str(replaygain_mode).strip().lower()
-                if val_rg not in VALID_REPLAYGAIN_MODES:
-                    raise ValueError(f"不支持的 ReplayGain 模式: {replaygain_mode}")
+                if val_rg not in VALID_REPLAYGAIN_MODES: raise ValueError(f"不支持的 ReplayGain 模式: {replaygain_mode}")
                 if val_rg != self._config.get("replaygain_mode", "off"):
                     self._config["replaygain_mode"] = val_rg
                     changed = True
@@ -1396,8 +1489,7 @@ class AudioPlayer:
                     self._config["eq_enabled"] = val_eq
                     changed = True
             if eq_gains is not None:
-                if not isinstance(eq_gains, list) or len(eq_gains) != 10:
-                    raise ValueError("eq_gains 必须为长度 10 的数组")
+                if not isinstance(eq_gains, list) or len(eq_gains) != 10: raise ValueError("eq_gains 必须为长度 10 的数组")
                 norm_gains = [round(max(-12.0, min(12.0, float(x))), 2) for x in eq_gains]
                 if norm_gains != self._config.get("eq_gains"):
                     self._config["eq_gains"] = norm_gains
@@ -1409,8 +1501,7 @@ class AudioPlayer:
                     changed = True
             if target_sample_rate is not None:
                 val_r = int(target_sample_rate)
-                if val_r not in SUPPORTED_SAMPLE_RATES:
-                    raise ValueError(f"不支持的目标采样率: {val_r}")
+                if val_r not in SUPPORTED_SAMPLE_RATES: raise ValueError(f"不支持的目标采样率: {val_r}")
                 if val_r != self._config["target_sample_rate"]:
                     self._config["target_sample_rate"] = val_r
                     changed = True
@@ -1421,15 +1512,13 @@ class AudioPlayer:
                     changed = True
             if changed and self._status in ("playing", "paused") and self._current_file:
                 restart_info = (self._current_file, self._last_position, self._status == "playing")
-
         self._save_config()
         if restart_info is not None:
             cur_file, pos, auto_play = restart_info
             try:
                 resolved, norm_rel = self._resolve_file(cur_file)
                 self._start_generation(resolved, norm_rel, start_sec=pos, auto_play=auto_play)
-            except Exception:
-                pass
+            except Exception: pass
         return self.get_state()
 
     def add_to_queue(self, files: list[str]) -> dict[str, Any]:
@@ -1453,33 +1542,34 @@ class AudioPlayer:
             for fs in cleaned:
                 try:
                     existing_idx = self._queue.index(fs)
-                except ValueError:
-                    existing_idx = -1
-                if existing_idx == self._queue_index and self._queue_index >= 0:
-                    continue
+                except ValueError: existing_idx = -1
+                if existing_idx == self._queue_index and self._queue_index >= 0: continue
                 if existing_idx > self._queue_index:
                     self._queue.pop(existing_idx)
-                    if existing_idx < insert_at:
-                        insert_at -= 1
-                elif 0 <= existing_idx < self._queue_index:
-                    # Keep history/played item or leave it and avoid duplicate
-                    continue
+                    if existing_idx < insert_at: insert_at -= 1
+                elif 0 <= existing_idx < self._queue_index: continue
                 self._queue.insert(insert_at, fs)
                 insert_at += 1
             return self._snapshot_locked()
 
     def remove_from_queue(self, index: int) -> dict[str, Any]:
         with self._lock:
-            if not (0 <= index < len(self._queue)):
-                raise ValueError(f"队列索引越界: {index}")
+            if not (0 <= index < len(self._queue)): raise ValueError(f"队列索引越界: {index}")
             self._queue.pop(index)
-            if index < self._queue_index:
-                self._queue_index -= 1
-            elif index == self._queue_index:
-                if not self._queue:
-                    self._queue_index = -1
-                else:
-                    self._queue_index = min(self._queue_index, len(self._queue) - 1)
+            if index < self._queue_index: self._queue_index -= 1
+            elif index == self._queue_index: self._queue_index = -1 if not self._queue else min(self._queue_index, len(self._queue) - 1)
+            return self._snapshot_locked()
+
+    def move_queue_item(self, from_index: int, to_index: int) -> dict[str, Any]:
+        with self._lock:
+            n = len(self._queue)
+            if not (0 <= from_index < n and 0 <= to_index < n): raise ValueError(f"队列索引越界: {from_index} -> {to_index}")
+            if from_index != to_index:
+                item = self._queue.pop(from_index)
+                self._queue.insert(to_index, item)
+                if self._queue_index == from_index: self._queue_index = to_index
+                elif from_index < self._queue_index <= to_index: self._queue_index -= 1
+                elif to_index <= self._queue_index < from_index: self._queue_index += 1
             return self._snapshot_locked()
 
     def clear_queue(self) -> dict[str, Any]:
@@ -1521,17 +1611,18 @@ class AudioPlayer:
             "queue_index": self._queue_index,
             "queue_length": len(self._queue),
             "queue": list(self._queue),
+            "underruns": {"stream": self._stream_underruns, "queue": self._queue_underruns},
         }
 
     def get_state(self) -> dict[str, Any]:
-        with self._lock:
-            return self._snapshot_locked()
+        with self._lock: return self._snapshot_locked()
 
     def shutdown(self) -> None:
+        # 退出前保存队列 + 当前曲目，供下次启动恢复
+        try: self.save_playback_state()
+        except Exception: pass
         self.stop()
         try:
             self._event_queue.put_nowait(_DISPATCH_STOP)
-        except queue.Full:
-            pass
-        if self._event_thread.is_alive() and self._event_thread is not threading.current_thread():
-            self._event_thread.join(timeout=1.5)
+        except queue.Full: pass
+        if self._event_thread.is_alive() and self._event_thread is not threading.current_thread(): self._event_thread.join(timeout=1.5)

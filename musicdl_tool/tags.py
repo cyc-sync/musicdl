@@ -19,17 +19,8 @@ from mutagen.oggvorbis import OggVorbis
 
 AUDIO_EXTS = {".flac", ".m4a", ".mp3", ".ogg", ".opus", ".wav", ".dsf", ".ape", ".alac", ".aac"}
 SKIP_DIRS = {"检测报告", "_backup_replaced", ".Spotlight-V100", ".Trashes", "__MACOSX"}
-BACKUP_DIR = Path("/Users/cycle/Agents/musicdl/data/tag_backups")
-ALLOWED_TAG_KEYS = (
-    "title",
-    "artist",
-    "album",
-    "albumartist",
-    "tracknumber",
-    "discnumber",
-    "date",
-    "genre",
-)
+BACKUP_DIR = Path("/Users/cycle/Agents/tools/musicdl/data/tag_backups")
+ALLOWED_TAG_KEYS = ("title", "artist", "album", "albumartist", "tracknumber", "discnumber", "date", "genre",)
 
 JUNK_PATTERNS = [
     re.compile(r"(www\.|\.com|\.cn|\.net|\.cc)", re.I),
@@ -39,30 +30,20 @@ JUNK_PATTERNS = [
     re.compile(r"^\s*未知(专辑|歌手|艺术家)?\s*$"),
 ]
 
-
 def _first_str(val: Any) -> str:
-    if val is None:
-        return ""
-    if isinstance(val, list):
-        return str(val[0]).strip() if val else ""
-    if isinstance(val, tuple):
-        return f"{val[0]}/{val[1]}" if len(val) >= 2 and val[1] else str(val[0])
+    if val is None: return ""
+    if isinstance(val, list): return str(val[0]).strip() if val else ""
+    if isinstance(val, tuple): return f"{val[0]}/{val[1]}" if len(val) >= 2 and val[1] else str(val[0])
     return str(val).strip()
 
-
 def _parse_num_pair(val: str) -> tuple[int, int]:
-    """Parse '3', '3/12', '03/12', '3 of 12' -> (3, 12)."""
     s = (val or "").strip()
-    if not s:
-        return (0, 0)
+    if not s: return (0, 0)
     m = re.match(r"^(\d+)\s*(?:/|of)\s*(\d+)$", s, re.I)
-    if m:
-        return (int(m.group(1)), int(m.group(2)))
+    if m: return (int(m.group(1)), int(m.group(2)))
     m = re.match(r"^(\d+)$", s)
-    if m:
-        return (int(m.group(1)), 0)
+    if m: return (int(m.group(1)), 0)
     return (0, 0)
-
 
 def read_tags(path: Path) -> dict[str, Any]:
     ext = path.suffix.lower()
@@ -90,7 +71,6 @@ def read_tags(path: Path) -> dict[str, Any]:
         if audio is None:
             info["error"] = "unreadable"
             return info
-
         ainfo = getattr(audio, "info", None)
         if ainfo is not None:
             info["sample_rate"] = getattr(ainfo, "sample_rate", None)
@@ -99,7 +79,6 @@ def read_tags(path: Path) -> dict[str, Any]:
             info["bitrate"] = int(br) if br else None
             dur = getattr(ainfo, "length", None)
             info["duration"] = round(float(dur), 2) if dur else None
-
         if isinstance(audio, FLAC):
             tags = audio.tags or {}
             info["title"] = _first_str(tags.get("title"))
@@ -140,7 +119,6 @@ def read_tags(path: Path) -> dict[str, Any]:
             info["genre"] = _first_str(tags.get("\xa9gen"))
             info["has_cover"] = bool(tags and tags.get("covr"))
         else:
-            # ID3-based (MP3, DSF, WAVE)
             tags = getattr(audio, "tags", None)
             if tags is not None:
                 info["title"] = _first_str(tags.get("TIT2"))
@@ -152,93 +130,61 @@ def read_tags(path: Path) -> dict[str, Any]:
                 info["date"] = _first_str(tags.get("TDRC"))
                 info["genre"] = _first_str(tags.get("TCON"))
                 info["has_cover"] = any(k.startswith("APIC") for k in tags.keys())
-    except Exception as e:
-        info["error"] = str(e)
-
+    except Exception as e: info["error"] = str(e)
     return info
-
 
 def detect_issues(item: dict[str, Any]) -> list[str]:
     issues: list[str] = []
-    if item.get("error"):
-        return [f"read_error:{item['error']}"]
-
+    if item.get("error"): return [f"read_error:{item['error']}"]
     title = item.get("title", "")
     artist = item.get("artist", "")
     album = item.get("album", "")
     track = item.get("tracknumber", "")
     disc = item.get("discnumber", "")
-
-    if not title:
-        issues.append("missing_title")
-    if not artist:
-        issues.append("missing_artist")
-    if not album:
-        issues.append("missing_album")
-    if not item.get("has_cover"):
-        issues.append("missing_cover")
-
-    if not track:
-        issues.append("missing_tracknumber")
+    if not title: issues.append("missing_title")
+    if not artist: issues.append("missing_artist")
+    if not album: issues.append("missing_album")
+    if not item.get("has_cover"): issues.append("missing_cover")
+    if not track: issues.append("missing_tracknumber")
     else:
         t_num, t_tot = _parse_num_pair(track)
-        if not re.match(r"^\d+(?:\s*/\s*\d+)?$", track.strip()):
-            issues.append("weird_tracknumber_format")
-        elif t_num <= 0 or t_num > 99:
-            issues.append("weird_tracknumber_value")
-        elif t_tot and t_num > t_tot:
-            issues.append("track_gt_total")
-
+        if not re.match(r"^\d+(?:\s*/\s*\d+)?$", track.strip()): issues.append("weird_tracknumber_format")
+        elif t_num <= 0 or t_num > 99: issues.append("weird_tracknumber_value")
+        elif t_tot and t_num > t_tot: issues.append("track_gt_total")
     if disc:
         d_num, d_tot = _parse_num_pair(disc)
-        if not re.match(r"^\d+(?:\s*/\s*\d+)?$", disc.strip()):
-            issues.append("weird_discnumber_format")
-        elif d_num <= 0 or (d_tot and d_num > d_tot):
-            issues.append("weird_discnumber_value")
-
+        if not re.match(r"^\d+(?:\s*/\s*\d+)?$", disc.strip()): issues.append("weird_discnumber_format")
+        elif d_num <= 0 or (d_tot and d_num > d_tot): issues.append("weird_discnumber_value")
     for field_name, val in (("title", title), ("artist", artist), ("album", album)):
         if val:
             for pat in JUNK_PATTERNS:
                 if pat.search(val):
                     issues.append(f"junk_in_{field_name}")
                     break
-
-    # Cross-check filename "Artist - Title.ext" (normalize NFD/NFC for macOS exFAT)
     stem = unicodedata.normalize("NFC", Path(item["file"]).stem)
     if " - " in stem:
         fn_artist, fn_title = stem.split(" - ", 1)
         fn_title_norm = re.sub(r"[\s\-_·.,!?'\"()（）\[\]]+", "", fn_title).lower()
         t_norm = re.sub(r"[\s\-_·.,!?'\"()（）\[\]]+", "", unicodedata.normalize("NFC", title)).lower()
-        if title and fn_title_norm and t_norm and (fn_title_norm not in t_norm and t_norm not in fn_title_norm):
-            issues.append("title_filename_mismatch")
-
+        if title and fn_title_norm and t_norm and (fn_title_norm not in t_norm and t_norm not in fn_title_norm): issues.append("title_filename_mismatch")
     return issues
-
 
 def scan_library(music_dir: str | Path, out_path: str | Path) -> dict[str, Any]:
     root = Path(music_dir)
-    if not root.exists():
-        raise FileNotFoundError(f"Music directory not found: {root}")
-
+    if not root.exists(): raise FileNotFoundError(f"Music directory not found: {root}")
     tracks: list[dict[str, Any]] = []
     issue_counts: Counter[str] = Counter()
     ext_counts: Counter[str] = Counter()
-
     for entry in sorted(root.iterdir(), key=lambda p: p.name.lower()):
-        if entry.name.startswith(".") or entry.name in SKIP_DIRS:
-            continue
-        if not entry.is_file():
-            continue
-        if entry.suffix.lower() not in AUDIO_EXTS:
-            continue
+        if entry.name.startswith(".") or entry.name in SKIP_DIRS: continue
+        if not entry.is_file(): continue
+        if entry.suffix.lower() not in AUDIO_EXTS: continue
         item = read_tags(entry)
         issues = detect_issues(item)
         item["issues"] = issues
         tracks.append(item)
         ext_counts[item["ext"]] += 1
-        for iss in issues:
-            issue_counts[iss] += 1
-
+        for iss in issues: issue_counts[iss] += 1
     flagged_count = sum(1 for t in tracks if t["issues"])
     manifest = {
         "music_dir": str(root),
@@ -249,76 +195,47 @@ def scan_library(music_dir: str | Path, out_path: str | Path) -> dict[str, Any]:
         "issue_counts": dict(issue_counts.most_common()),
         "tracks": tracks,
     }
-
     out = Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
     return manifest
 
-
 def write_tags(path: Path, updates: dict[str, str]) -> None:
-    """Safely update common tags without touching cover art or audio stream."""
     audio = MutagenFile(str(path), easy=False)
-    if audio is None:
-        raise ValueError(f"Unsupported or unreadable audio file: {path}")
-
+    if audio is None: raise ValueError(f"Unsupported or unreadable audio file: {path}")
     if isinstance(audio, (FLAC, OggVorbis)):
         for k in ("title", "artist", "album", "albumartist", "tracknumber", "discnumber", "date", "genre"):
             if k in updates:
                 val = str(updates[k]).strip()
-                if val:
-                    audio[k] = val
-                elif k in audio:
-                    del audio[k]
+                if val: audio[k] = val
+                elif k in audio: del audio[k]
         audio.save()
         return
-
     if isinstance(audio, MP4):
-        atom_map = {
-            "title": "\xa9nam",
-            "artist": "\xa9ART",
-            "album": "\xa9alb",
-            "albumartist": "aART",
-            "date": "\xa9day",
-            "genre": "\xa9gen",
-        }
-        if audio.tags is None:
-            audio.add_tags()
+        atom_map = {"title": "\xa9nam", "artist": "\xa9ART", "album": "\xa9alb", "albumartist": "aART", "date": "\xa9day", "genre": "\xa9gen",}
+        if audio.tags is None: audio.add_tags()
         for k, atom in atom_map.items():
             if k in updates:
                 val = str(updates[k]).strip()
-                if val:
-                    audio.tags[atom] = [val]
-                elif atom in audio.tags:
-                    del audio.tags[atom]
+                if val: audio.tags[atom] = [val]
+                elif atom in audio.tags: del audio.tags[atom]
         if "tracknumber" in updates:
             val = str(updates["tracknumber"]).strip()
-            if val:
-                audio.tags["trkn"] = [_parse_num_pair(val)]
-            elif "trkn" in audio.tags:
-                del audio.tags["trkn"]
+            if val: audio.tags["trkn"] = [_parse_num_pair(val)]
+            elif "trkn" in audio.tags: del audio.tags["trkn"]
         if "discnumber" in updates:
             val = str(updates["discnumber"]).strip()
-            if val:
-                audio.tags["disk"] = [_parse_num_pair(val)]
-            elif "disk" in audio.tags:
-                del audio.tags["disk"]
+            if val: audio.tags["disk"] = [_parse_num_pair(val)]
+            elif "disk" in audio.tags: del audio.tags["disk"]
         audio.save()
         return
-
-    # ID3-based (MP3, DSF, WAVE)
     if isinstance(audio, (MP3, DSF)):
-        if audio.tags is None:
-            audio.add_tags()
+        if audio.tags is None: audio.add_tags()
         tags = audio.tags
     else:
-        if getattr(audio, "tags", None) is None:
-            audio.add_tags()
+        if getattr(audio, "tags", None) is None: audio.add_tags()
         tags = audio.tags
-
-    if not isinstance(tags, ID3):
-        raise ValueError(f"Unsupported tag container {type(tags).__name__} for {path.name}")
-
+    if not isinstance(tags, ID3): raise ValueError(f"Unsupported tag container {type(tags).__name__} for {path.name}")
     frame_map = {
         "title": ("TIT2", TIT2),
         "artist": ("TPE1", TPE1),
@@ -332,33 +249,21 @@ def write_tags(path: Path, updates: dict[str, str]) -> None:
     for k, (fid, cls) in frame_map.items():
         if k in updates:
             val = str(updates[k]).strip()
-            if val:
-                tags.setall(fid, [cls(encoding=3, text=val)])
-            else:
-                tags.delall(fid)
+            if val: tags.setall(fid, [cls(encoding=3, text=val)])
+            else: tags.delall(fid)
     audio.save()
 
-
 def detect_image_mime(data: bytes) -> str | None:
-    if data.startswith(b"\xff\xd8\xff"):
-        return "image/jpeg"
-    if data.startswith(b"\x89PNG\r\n\x1a\n"):
-        return "image/png"
+    if data.startswith(b"\xff\xd8\xff"): return "image/jpeg"
+    if data.startswith(b"\x89PNG\r\n\x1a\n"): return "image/png"
     return None
 
-
 def embed_cover(path: Path, image_bytes: bytes) -> None:
-    """Embed front cover image bytes into supported audio containers without re-encoding."""
-    if not image_bytes or len(image_bytes) < 1024:
-        raise ValueError(f"Cover image data too small ({len(image_bytes) if image_bytes else 0} bytes)")
+    if not image_bytes or len(image_bytes) < 1024: raise ValueError(f"Cover image data too small ({len(image_bytes) if image_bytes else 0} bytes)")
     mime = detect_image_mime(image_bytes)
-    if mime is None:
-        raise ValueError("Unsupported or invalid cover image format (expected JPEG or PNG)")
-
+    if mime is None: raise ValueError("Unsupported or invalid cover image format (expected JPEG or PNG)")
     audio = MutagenFile(str(path), easy=False)
-    if audio is None:
-        raise ValueError(f"Unsupported or unreadable audio file: {path}")
-
+    if audio is None: raise ValueError(f"Unsupported or unreadable audio file: {path}")
     if isinstance(audio, FLAC):
         pic = Picture()
         pic.type = 3
@@ -369,7 +274,6 @@ def embed_cover(path: Path, image_bytes: bytes) -> None:
         audio.add_picture(pic)
         audio.save()
         return
-
     if isinstance(audio, OggVorbis):
         pic = Picture()
         pic.type = 3
@@ -379,58 +283,38 @@ def embed_cover(path: Path, image_bytes: bytes) -> None:
         audio["metadata_block_picture"] = [base64.b64encode(pic.write()).decode("ascii")]
         audio.save()
         return
-
     if isinstance(audio, MP4):
-        if audio.tags is None:
-            audio.add_tags()
+        if audio.tags is None: audio.add_tags()
         img_fmt = MP4Cover.FORMAT_PNG if mime == "image/png" else MP4Cover.FORMAT_JPEG
         audio.tags["covr"] = [MP4Cover(image_bytes, imageformat=img_fmt)]
         audio.save()
         return
-
-    if getattr(audio, "tags", None) is None:
-        audio.add_tags()
+    if getattr(audio, "tags", None) is None: audio.add_tags()
     tags = audio.tags
-    if not isinstance(tags, ID3):
-        raise ValueError(f"Unsupported tag container {type(tags).__name__} for {path.name}")
+    if not isinstance(tags, ID3): raise ValueError(f"Unsupported tag container {type(tags).__name__} for {path.name}")
     tags.delall("APIC")
     tags.add(APIC(encoding=3, mime=mime, type=3, desc="Cover", data=image_bytes))
     audio.save()
 
-
-def apply_tag_plan(
-    plan_path: str | Path,
-    music_dir: str | Path,
-    dry_run: bool = True,
-) -> dict[str, Any]:
+def apply_tag_plan(plan_path: str | Path, music_dir: str | Path, dry_run: bool = True,) -> dict[str, Any]:
     root = Path(music_dir)
     plan_raw = json.loads(Path(plan_path).read_text(encoding="utf-8"))
     items = plan_raw.get("changes", plan_raw) if isinstance(plan_raw, dict) else plan_raw
-    if not isinstance(items, list):
-        raise ValueError("Tag plan JSON must be a list or an object with a 'changes' list")
-
+    if not isinstance(items, list): raise ValueError("Tag plan JSON must be a list or an object with a 'changes' list")
     backup_records: list[dict[str, Any]] = []
     applied: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
-
     for entry in items:
         rel_file = entry.get("file")
         updates = entry.get("updates") or {}
-        if not rel_file or not updates:
-            continue
+        if not rel_file or not updates: continue
         target = root / rel_file
         if not target.exists():
             errors.append({"file": rel_file, "error": "file_not_found"})
             continue
         before = read_tags(target)
-        diff = {
-            k: {"before": before.get(k, ""), "after": str(v).strip()}
-            for k, v in updates.items()
-            if str(before.get(k, "")).strip() != str(v).strip()
-        }
-        if not diff:
-            continue
-
+        diff = {k: {"before": before.get(k, ""), "after": str(v).strip()} for k, v in updates.items() if str(before.get(k, "")).strip() != str(v).strip()}
+        if not diff: continue
         backup_records.append({"file": rel_file, "before": before, "updates": updates})
         if not dry_run:
             try:
@@ -439,14 +323,12 @@ def apply_tag_plan(
                 errors.append({"file": rel_file, "error": str(e)})
                 continue
         applied.append({"file": rel_file, "diff": diff})
-
     backup_file = None
     if not dry_run and backup_records:
         BACKUP_DIR.mkdir(parents=True, exist_ok=True)
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
         backup_file = BACKUP_DIR / f"tags_backup_{ts}.json"
         backup_file.write_text(json.dumps(backup_records, ensure_ascii=False, indent=2), encoding="utf-8")
-
     return {
         "dry_run": dry_run,
         "changed_count": len(applied),
@@ -456,26 +338,17 @@ def apply_tag_plan(
         "errors": errors,
     }
 
-
-def batch_update_tags(
-    items: list[dict[str, Any]],
-    music_dir: str | Path,
-    backup_dir: str | Path | None = None,
-) -> dict[str, Any]:
-    """Apply multiple tag updates with automatic backup to ``backup_dir``."""
+def batch_update_tags(items: list[dict[str, Any]], music_dir: str | Path, backup_dir: str | Path | None = None,) -> dict[str, Any]:
     root = Path(music_dir).resolve()
     bdir = Path(backup_dir) if backup_dir else BACKUP_DIR
     backup_records: list[dict[str, Any]] = []
     changed_files: list[str] = []
     errors: list[dict[str, Any]] = []
-
     for entry in items:
-        if not isinstance(entry, dict):
-            continue
+        if not isinstance(entry, dict): continue
         rel_file = str(entry.get("file") or "").strip()
         raw_updates = entry.get("updates")
-        if not rel_file or not isinstance(raw_updates, dict):
-            continue
+        if not rel_file or not isinstance(raw_updates, dict): continue
         target = (root / rel_file).resolve()
         try:
             target.relative_to(root)
@@ -485,47 +358,24 @@ def batch_update_tags(
         if not target.exists():
             errors.append({"file": rel_file, "error": "file_not_found"})
             continue
-
-        filtered = {
-            k: str(v).strip()
-            for k, v in raw_updates.items()
-            if k in ALLOWED_TAG_KEYS and v is not None
-        }
-        if not filtered:
-            continue
-
+        filtered = {k: str(v).strip() for k, v in raw_updates.items() if k in ALLOWED_TAG_KEYS and v is not None}
+        if not filtered: continue
         before = read_tags(target)
-        diff = {
-            k: v for k, v in filtered.items()
-            if str(before.get(k, "")).strip() != v
-        }
-        if not diff:
-            continue
-
-        backup_records.append(
-            {
-                "file": rel_file,
-                "before": {k: before.get(k, "") for k in diff},
-                "updates": diff,
-            }
-        )
+        diff = {k: v for k, v in filtered.items() if str(before.get(k, "")).strip() != v}
+        if not diff: continue
+        backup_records.append({"file": rel_file, "before": {k: before.get(k, "") for k in diff}, "updates": diff,})
         try:
             write_tags(target, diff)
             changed_files.append(rel_file)
         except Exception as exc:
             errors.append({"file": rel_file, "error": str(exc)})
             backup_records.pop()
-
     backup_file: Path | None = None
     if backup_records:
         bdir.mkdir(parents=True, exist_ok=True)
         ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
         backup_file = bdir / f"tags_backup_{ts}.json"
-        backup_file.write_text(
-            json.dumps(backup_records, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-
+        backup_file.write_text(json.dumps(backup_records, ensure_ascii=False, indent=2), encoding="utf-8",)
     return {
         "changed_count": len(changed_files),
         "error_count": len(errors),
@@ -534,15 +384,9 @@ def batch_update_tags(
         "errors": errors,
     }
 
-
-def list_tag_backups(
-    backup_dir: str | Path | None = None,
-    limit: int = 50,
-) -> list[dict[str, Any]]:
-    """List tag backup JSON snapshots newest-first."""
+def list_tag_backups(backup_dir: str | Path | None = None, limit: int = 50,) -> list[dict[str, Any]]:
     bdir = Path(backup_dir) if backup_dir else BACKUP_DIR
-    if not bdir.exists():
-        return []
+    if not bdir.exists(): return []
     files = sorted(bdir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
     out: list[dict[str, Any]] = []
     for p in files[: max(1, int(limit))]:
@@ -550,51 +394,29 @@ def list_tag_backups(
             data = json.loads(p.read_text(encoding="utf-8"))
             records = data if isinstance(data, list) else []
             preview = [str(r.get("file") or "") for r in records[:10] if isinstance(r, dict)]
-            out.append(
-                {
-                    "name": p.name,
-                    "created_at": datetime.fromtimestamp(p.stat().st_mtime).isoformat(timespec="seconds"),
-                    "count": len(records),
-                    "files": preview,
-                }
-            )
-        except Exception:
-            continue
+            out.append({"name": p.name, "created_at": datetime.fromtimestamp(p.stat().st_mtime).isoformat(timespec="seconds"), "count": len(records), "files": preview,})
+        except Exception: continue
     return out
 
-
-def rollback_tag_backup(
-    backup_name: str,
-    music_dir: str | Path,
-    backup_dir: str | Path | None = None,
-) -> dict[str, Any]:
-    """Restore previous tags recorded in a backup JSON snapshot."""
+def rollback_tag_backup(backup_name: str, music_dir: str | Path, backup_dir: str | Path | None = None,) -> dict[str, Any]:
     root = Path(music_dir).resolve()
     bdir = (Path(backup_dir) if backup_dir else BACKUP_DIR).resolve()
     name = str(backup_name or "").strip()
-    if not name or "/" in name or "\\" in name or ".." in name:
-        raise ValueError("Invalid backup name")
+    if not name or "/" in name or "\\" in name or ".." in name: raise ValueError("Invalid backup name")
     backup_path = (bdir / name).resolve()
     try:
         backup_path.relative_to(bdir)
-    except ValueError as exc:
-        raise ValueError("Invalid backup path") from exc
-    if not backup_path.exists():
-        raise FileNotFoundError(f"Backup not found: {name}")
-
+    except ValueError as exc: raise ValueError("Invalid backup path") from exc
+    if not backup_path.exists(): raise FileNotFoundError(f"Backup not found: {name}")
     records = json.loads(backup_path.read_text(encoding="utf-8"))
-    if not isinstance(records, list):
-        raise ValueError("Invalid backup format")
-
+    if not isinstance(records, list): raise ValueError("Invalid backup format")
     restored_files: list[str] = []
     errors: list[dict[str, Any]] = []
     for rec in records:
-        if not isinstance(rec, dict):
-            continue
+        if not isinstance(rec, dict): continue
         rel_file = str(rec.get("file") or "").strip()
         before = rec.get("before")
-        if not rel_file or not isinstance(before, dict):
-            continue
+        if not rel_file or not isinstance(before, dict): continue
         target = (root / rel_file).resolve()
         try:
             target.relative_to(root)
@@ -604,23 +426,10 @@ def rollback_tag_backup(
         if not target.exists():
             errors.append({"file": rel_file, "error": "file_not_found"})
             continue
-
-        restore_fields = {
-            k: str(v).strip()
-            for k, v in before.items()
-            if k in ALLOWED_TAG_KEYS and v is not None
-        }
-        if not restore_fields:
-            continue
+        restore_fields = {k: str(v).strip() for k, v in before.items() if k in ALLOWED_TAG_KEYS and v is not None}
+        if not restore_fields: continue
         try:
             write_tags(target, restore_fields)
             restored_files.append(rel_file)
-        except Exception as exc:
-            errors.append({"file": rel_file, "error": str(exc)})
-
-    return {
-        "restored_count": len(restored_files),
-        "error_count": len(errors),
-        "restored_files": restored_files,
-        "errors": errors,
-    }
+        except Exception as exc: errors.append({"file": rel_file, "error": str(exc)})
+    return {"restored_count": len(restored_files), "error_count": len(errors), "restored_files": restored_files, "errors": errors,}
