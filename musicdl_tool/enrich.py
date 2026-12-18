@@ -15,7 +15,7 @@ import httpx
 
 from .tags import AUDIO_EXTS, BACKUP_DIR, SKIP_DIRS, detect_image_mime, embed_cover, read_tags, write_tags
 
-COVER_CACHE_DIR = Path("/Users/cycle/Agents/tools/musicdl/data/cover_cache")
+COVER_CACHE_DIR = Path(__file__).resolve().parent.parent / "data" / "cover_cache"
 NETEASE_HEADERS = {"Referer": "https://music.163.com/", "User-Agent": "Mozilla/5.0"}
 
 _ITUNES_LOCK = threading.Lock()

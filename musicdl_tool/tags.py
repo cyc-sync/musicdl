@@ -19,7 +19,7 @@ from mutagen.oggvorbis import OggVorbis
 
 AUDIO_EXTS = {".flac", ".m4a", ".mp3", ".ogg", ".opus", ".wav", ".dsf", ".ape", ".alac", ".aac"}
 SKIP_DIRS = {"检测报告", "_backup_replaced", ".Spotlight-V100", ".Trashes", "__MACOSX"}
-BACKUP_DIR = Path("/Users/cycle/Agents/tools/musicdl/data/tag_backups")
+BACKUP_DIR = Path(__file__).resolve().parent.parent / "data" / "tag_backups"
 ALLOWED_TAG_KEYS = ("title", "artist", "album", "albumartist", "tracknumber", "discnumber", "date", "genre",)
 
 JUNK_PATTERNS = [

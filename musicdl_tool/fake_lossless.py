@@ -12,7 +12,7 @@ from .lossless_check import check_lossless, compare_audio_content
 from .pymusicdl_client import PyMusicDLClient
 from .tags import read_tags, write_tags
 
-DEFAULT_STAGING_DIR = Path("/Users/cycle/Agents/tools/musicdl/data/staging")
+DEFAULT_STAGING_DIR = Path(__file__).resolve().parent.parent / "data" / "staging"
 
 FAST_LOSSLESS_SOURCES = ["QQMusicClient"]
 FALLBACK_SOURCES = ["NeteaseMusicClient", "KuwoMusicClient"]

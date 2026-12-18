@@ -13,7 +13,7 @@ import httpx
 from bs4 import BeautifulSoup
 from mutagen import File as MutagenFile
 
-PROJECT_ROOT = Path("/Users/cycle/Agents/tools/musicdl")
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_BIN = PROJECT_ROOT / "bin" / "music-dl"
 DEFAULT_LOG = PROJECT_ROOT / "data" / "server.log"
 DEFAULT_PORT = 8080

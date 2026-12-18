@@ -8,7 +8,7 @@ from pathlib import Path
 from rich.console import Console
 from rich.table import Table
 
-from .client import DEFAULT_BASE_URL, MusicDLClient
+from .client import DEFAULT_BASE_URL, PROJECT_ROOT, MusicDLClient
 from .fake_lossless import (DEFAULT_BACKUP_DIR, DEFAULT_CSV, DEFAULT_MUSIC_DIR, _find_best_with_engine, execute_replacements, plan_replacements,)
 from .lossless_check import check_lossless, compare_audio_content
 from .pymusicdl_client import PyMusicDLClient
@@ -268,7 +268,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.set_defaults(func=cmd_compare_audio)
     sp = sub.add_parser("scan-tags", help="Scan audio metadata tags in local music folder")
     sp.add_argument("--dir", default=str(DEFAULT_MUSIC_DIR))
-    sp.add_argument("--out", default="/Users/cycle/Agents/tools/musicdl/data/tags_manifest.json")
+    sp.add_argument("--out", default=str(PROJECT_ROOT / "data" / "tags_manifest.json"))
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(func=cmd_scan_tags)
     sp = sub.add_parser("apply-tags", help="Apply a tag-update JSON plan (dry-run by default)")
@@ -278,7 +278,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.set_defaults(func=cmd_apply_tags)
     sp = sub.add_parser("enrich-scan", help="Fetch online album & cover-art candidates for tracks missing metadata")
     sp.add_argument("--dir", default=str(DEFAULT_MUSIC_DIR))
-    sp.add_argument("--out", default="/Users/cycle/Agents/tools/musicdl/data/enrich_candidates.json")
+    sp.add_argument("--out", default=str(PROJECT_ROOT / "data" / "enrich_candidates.json"))
     sp.add_argument("--workers", type=int, default=4)
     sp.set_defaults(func=cmd_enrich_scan)
     sp = sub.add_parser("enrich-apply", help="Apply an album & cover-art enrichment plan (dry-run by default)")
@@ -290,7 +290,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("plan-replace", help="Plan replacements for flagged fake-lossless files")
     sp.add_argument("--csv", default=str(DEFAULT_CSV))
     sp.add_argument("--dir", default=str(DEFAULT_MUSIC_DIR))
-    sp.add_argument("--out", default="/Users/cycle/Agents/tools/musicdl/data/replace_plan.json")
+    sp.add_argument("--out", default=str(PROJECT_ROOT / "data" / "replace_plan.json"))
     sp.add_argument("--grades", default="A,B,C")
     sp.add_argument("--sources")
     sp.add_argument("--limit", type=int)
