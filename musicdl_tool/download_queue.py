@@ -26,6 +26,7 @@ CREATE TABLE IF NOT EXISTS download_jobs (
     source          TEXT DEFAULT '',
     quality_label   TEXT DEFAULT '',
     filename        TEXT NOT NULL,
+    target_dir      TEXT DEFAULT '',
     play_after      INTEGER DEFAULT 0,
     stage           TEXT NOT NULL,
     downloaded_bytes INTEGER DEFAULT 0,
@@ -54,6 +55,33 @@ class DownloadQueueManager:
             return not Path("/", "Volumes", parts[2]).exists()
         return False
 
+    def default_singles_dir(self) -> Path:
+        singles = self.music_dir / "单曲"
+        if singles.is_dir():
+            return singles
+        return self.music_dir
+
+    def resolve_target_dir(self, target_dir: str = "") -> Path:
+        raw = str(target_dir or "").strip()
+        if not raw:
+            return self.default_singles_dir()
+        p = Path(raw).expanduser()
+        if p.is_absolute():
+            if self._is_unmounted_volume_path(p):
+                raise RuntimeError(f"目标目录所在磁盘未挂载: {p}")
+            return p
+        if any(part == ".." for part in p.parts):
+            raise ValueError("目标目录不能包含上级路径 '..'")
+        dest = self.music_dir / p
+        if self.music_dir.exists():
+            root_resolved = self.music_dir.resolve()
+            dest_resolved = dest.resolve()
+            try:
+                dest_resolved.relative_to(root_resolved)
+            except ValueError as exc:
+                raise ValueError("目标目录超出音乐库根目录范围") from exc
+        return dest
+
     def __init__(
         self,
         music_dir: Path | str,
@@ -79,13 +107,16 @@ class DownloadQueueManager:
         self._cancel_events: dict[str, threading.Event] = {}
         self._last_db_flush: dict[str, float] = {}
         self._shutdown_flag = False
+        self._conn_closed = False
         self._conn = sqlite3.connect(str(self._db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA busy_timeout=5000;")
         self._conn.execute("PRAGMA journal_mode=WAL;")
         self._conn.execute(_CREATE_TABLE_SQL)
         try:
             cols = {r[1] for r in self._conn.execute("PRAGMA table_info(download_jobs)").fetchall()}
             if "postprocess_summary" not in cols: self._conn.execute("ALTER TABLE download_jobs ADD COLUMN postprocess_summary TEXT DEFAULT ''")
+            if "target_dir" not in cols: self._conn.execute("ALTER TABLE download_jobs ADD COLUMN target_dir TEXT DEFAULT ''")
         except Exception: pass
         self._conn.commit()
         self._executor = concurrent.futures.ThreadPoolExecutor(max_workers=max_concurrency, thread_name_prefix="dlq",)
@@ -110,6 +141,7 @@ class DownloadQueueManager:
         d.pop("song_json", None)
         d["play_after"] = bool(d.get("play_after", 0))
         d["played"] = bool(d.get("played", 0))
+        d["target_dir"] = str(d.get("target_dir") or "")
         return d
 
     def _update_job(self, job_id: str, *, force_db: bool = True, **fields: Any) -> None:
@@ -120,27 +152,33 @@ class DownloadQueueManager:
             if not should_flush:
                 last = self._last_db_flush.get(job_id, 0.0)
                 if time.time() - last >= 0.35: should_flush = True
-            if should_flush:
-                set_parts = []
-                values: list[Any] = []
-                for k, v in fields.items():
-                    if isinstance(v, bool): v = int(v)
-                    set_parts.append(f"{k}=?")
-                    values.append(v)
-                set_parts.append("updated_at=?")
-                values.append(time.time())
-                values.append(job_id)
-                sql = f"UPDATE download_jobs SET {', '.join(set_parts)} WHERE job_id=?"
-                self._conn.execute(sql, values)
-                self._conn.commit()
-                self._last_db_flush[job_id] = time.time()
+            if should_flush and not self._conn_closed:
+                try:
+                    set_parts = []
+                    values: list[Any] = []
+                    for k, v in fields.items():
+                        if isinstance(v, bool): v = int(v)
+                        set_parts.append(f"{k}=?")
+                        values.append(v)
+                    set_parts.append("updated_at=?")
+                    values.append(time.time())
+                    values.append(job_id)
+                    sql = f"UPDATE download_jobs SET {', '.join(set_parts)} WHERE job_id=?"
+                    self._conn.execute(sql, values)
+                    self._conn.commit()
+                    self._last_db_flush[job_id] = time.time()
+                except sqlite3.ProgrammingError:
+                    pass  # Connection closed during shutdown
 
     def _read_job(self, job_id: str) -> dict[str, Any] | None:
         row = self._conn.execute("SELECT * FROM download_jobs WHERE job_id=?", (job_id,)).fetchone()
         if row is None: return None
         return self._row_to_dict(row)
 
-    def enqueue(self, candidate_id: str, engine: str, song: dict[str, Any], filename: str, play_after: bool = False, meta: dict[str, Any] | None = None,) -> dict[str, Any]:
+    def enqueue(self, candidate_id: str, engine: str, song: dict[str, Any], filename: str, play_after: bool = False, meta: dict[str, Any] | None = None, target_dir: str = "",) -> dict[str, Any]:
+        norm_target_dir = str(target_dir or "").strip()
+        if norm_target_dir:
+            self.resolve_target_dir(norm_target_dir)
         job_id = uuid.uuid4().hex[:16]
         now = time.time()
         meta = meta or {}
@@ -160,6 +198,7 @@ class DownloadQueueManager:
             "source": source,
             "quality_label": quality_label,
             "filename": filename,
+            "target_dir": norm_target_dir,
             "play_after": int(play_after),
             "stage": "queued",
             "downloaded_bytes": 0,
@@ -176,11 +215,64 @@ class DownloadQueueManager:
         cols = ", ".join(row.keys())
         placeholders = ", ".join(["?"] * len(row))
         with self._lock:
+            existing = self._conn.execute(
+                "SELECT * FROM download_jobs WHERE COALESCE(target_dir,'')=? "
+                "AND stage IN ('queued','connecting','downloading','postprocessing') "
+                "AND ((candidate_id!='' AND candidate_id=?) OR filename=?) LIMIT 1",
+                (norm_target_dir, candidate_id or "", filename),
+            ).fetchone()
+            if existing is not None:
+                return self._row_to_dict(existing)
             self._conn.execute(f"INSERT INTO download_jobs ({cols}) VALUES ({placeholders})", list(row.values()),)
             self._conn.commit()
             public = self._row_to_dict(self._conn.execute("SELECT * FROM download_jobs WHERE job_id=?", (job_id,)).fetchone())
         self._executor.submit(self._run_job, job_id)
         return public
+
+    def enqueue_failed(
+        self,
+        *,
+        filename: str,
+        error: str,
+        meta: dict[str, Any] | None = None,
+        target_dir: str = "",
+        engine: str = "pymusicdl",
+    ) -> dict[str, Any]:
+        norm_target_dir = str(target_dir or "").strip()
+        job_id = uuid.uuid4().hex[:16]
+        now = time.time()
+        meta = meta or {}
+        row = {
+            "job_id": job_id,
+            "candidate_id": f"err_{job_id[:10]}",
+            "engine": engine,
+            "song_json": "{}",
+            "title": str(meta.get("title") or filename),
+            "artist": str(meta.get("artist") or ""),
+            "album": str(meta.get("album") or ""),
+            "source": str(meta.get("source") or ""),
+            "quality_label": str(meta.get("quality_label") or ""),
+            "filename": filename,
+            "target_dir": norm_target_dir,
+            "play_after": 0,
+            "stage": "error",
+            "downloaded_bytes": 0,
+            "total_bytes": None,
+            "percent": None,
+            "speed_bps": 0,
+            "file": None,
+            "path": None,
+            "played": 0,
+            "error": str(error or "未找到可下载音源"),
+            "created_at": now,
+            "updated_at": now,
+        }
+        cols = ", ".join(row.keys())
+        placeholders = ", ".join(["?"] * len(row))
+        with self._lock:
+            self._conn.execute(f"INSERT INTO download_jobs ({cols}) VALUES ({placeholders})", list(row.values()))
+            self._conn.commit()
+            return self._row_to_dict(self._conn.execute("SELECT * FROM download_jobs WHERE job_id=?", (job_id,)).fetchone())
 
     def get_job(self, job_id: str) -> dict[str, Any] | None:
         with self._lock:
@@ -239,7 +331,8 @@ class DownloadQueueManager:
             self._live_jobs.pop(job_id, None)
             self._last_db_flush.pop(job_id, None)
         self._executor.submit(self._run_job, job_id)
-        return self._read_job(job_id)
+        with self._lock:
+            return self._read_job(job_id)
 
     def cancel_job(self, job_id: str) -> dict[str, Any] | None:
         with self._lock:
@@ -256,7 +349,7 @@ class DownloadQueueManager:
                 if live is not None:
                     live["stage"] = "cancelled"
                     live["error"] = "已取消"
-        return self._read_job(job_id)
+            return self._read_job(job_id)
 
     def clear_finished(self) -> int:
         with self._lock:
@@ -285,6 +378,7 @@ class DownloadQueueManager:
             song = json.loads(row["song_json"])
             engine = row["engine"]
             filename = row["filename"]
+            target_dir_raw = str(row["target_dir"] or "") if "target_dir" in row.keys() else ""
             play_after = bool(row["play_after"])
             self._live_jobs[job_id] = {
                 "job_id": job_id,
@@ -296,6 +390,7 @@ class DownloadQueueManager:
                 "source": row["source"],
                 "quality_label": row["quality_label"],
                 "filename": filename,
+                "target_dir": target_dir_raw,
                 "play_after": play_after,
                 "stage": "connecting",
                 "downloaded_bytes": 0,
@@ -311,13 +406,14 @@ class DownloadQueueManager:
             }
         saved_path: Path | None = None
         try:
-            if self._is_unmounted_volume_path(self.music_dir):
-                raise RuntimeError(f"音乐目录所在磁盘未挂载: {self.music_dir}")
-            if not self.music_dir.exists():
+            dest_dir = self.resolve_target_dir(target_dir_raw)
+            if self._is_unmounted_volume_path(dest_dir):
+                raise RuntimeError(f"目标目录所在磁盘未挂载: {dest_dir}")
+            if not dest_dir.exists():
                 try:
-                    self.music_dir.mkdir(parents=True, exist_ok=True)
+                    dest_dir.mkdir(parents=True, exist_ok=True)
                 except OSError as exc:
-                    raise RuntimeError(f"无法创建或访问音乐目录 {self.music_dir}: {exc}") from exc
+                    raise RuntimeError(f"无法创建或访问目标目录 {dest_dir}: {exc}") from exc
             ema_speed: float = 0.0
             last_bytes: int = 0
             last_time: float = time.time()
@@ -334,16 +430,18 @@ class DownloadQueueManager:
                 last_time = now
                 percent = (downloaded / total * 100.0) if total and total > 0 else None
                 self._update_job(job_id, force_db=False, downloaded_bytes=downloaded, total_bytes=total, percent=percent, speed_bps=ema_speed, stage="downloading",)
-            if self._downloader_fn is not None: saved_path = self._downloader_fn(engine, song, self.music_dir, filename, _progress)
+            if self._downloader_fn is not None: saved_path = self._downloader_fn(engine, song, dest_dir, filename, _progress)
             else:
+                if not song:
+                    raise RuntimeError("无可用音源链接，请在单曲搜歌中手动选择音源下载")
                 if engine == "pymusicdl":
                     from .pymusicdl_client import PyMusicDLClient
                     client = PyMusicDLClient()
-                    saved_path = client.download(song, self.music_dir, filename=filename, progress_cb=_progress)
+                    saved_path = client.download(song, dest_dir, filename=filename, progress_cb=_progress)
                 else:
                     from .client import MusicDLClient
                     client = MusicDLClient()
-                    saved_path = client.download(song, self.music_dir, filename=filename, embed=True, progress_cb=_progress)
+                    saved_path = client.download(song, dest_dir, filename=filename, embed=True, progress_cb=_progress)
             if cancel_event.is_set(): raise _DownloadCancelledError()
             self._update_job(job_id, force_db=True, stage="postprocessing", percent=100.0)
             postprocess_summary = ""
@@ -353,21 +451,31 @@ class DownloadQueueManager:
                 else: rel_file, played = res[0], bool(res[1])
             else:
                 try:
-                    rel_file = str(saved_path.relative_to(self.music_dir))
-                except ValueError: rel_file = saved_path.name
+                    rel_file = saved_path.relative_to(self.music_dir).as_posix()
+                except ValueError: rel_file = str(saved_path)
                 played = False
+            # Check cancel again before marking done
+            if cancel_event.is_set(): raise _DownloadCancelledError()
             self._update_job(job_id, force_db=True, stage="done", file=rel_file, path=str(saved_path), played=played, percent=100.0, postprocess_summary=postprocess_summary,)
         except _DownloadCancelledError: self._update_job(job_id, force_db=True, stage="cancelled", error="已取消")
         except Exception as exc: self._update_job(job_id, force_db=True, stage="error", error=str(exc))
         finally:
             with self._lock:
-                self._cancel_events.pop(job_id, None)
-                self._last_db_flush.pop(job_id, None)
-                self._live_jobs.pop(job_id, None)
+                # Only cleanup if the cancel_event matches (so retry isn't clobbered)
+                if self._cancel_events.get(job_id) is cancel_event:
+                    self._cancel_events.pop(job_id, None)
+                    self._last_db_flush.pop(job_id, None)
+                    self._live_jobs.pop(job_id, None)
 
     def shutdown(self) -> None:
         self._shutdown_flag = True
         with self._lock:
             for event in self._cancel_events.values(): event.set()
         self._executor.shutdown(wait=False, cancel_futures=True)
-        with self._lock: self._conn.close()
+        with self._lock:
+            if not self._conn_closed:
+                try:
+                    self._conn.close()
+                except Exception:
+                    pass
+                self._conn_closed = True

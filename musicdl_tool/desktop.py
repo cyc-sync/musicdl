@@ -10,21 +10,18 @@ from typing import Callable
 from .client import PROJECT_ROOT
 from .fake_lossless import DEFAULT_MUSIC_DIR
 from .menubar import MacOSMenuBarController
-from .web import DEFAULT_HOST, DEFAULT_PORT, _WebAppState, _local_ui_url, _make_handler
+from .web import DEFAULT_HOST, DEFAULT_PORT, _WebAppState, _load_ui_state, _local_ui_url, _make_handler, _MusicDLHTTPServer
 
 def _show_existing_window(url: str) -> None:
     """Best-effort activation of the running app so the Dock click gives feedback."""
     try:
-        from AppKit import NSWorkspace
+        from AppKit import NSWorkspace, NSApplicationActivateIgnoringOtherApps
         for app in NSWorkspace.sharedWorkspace().runningApplications():
-            if "MusicDL Studio" in (app.localizedName() or ""):
-                app.activateWithOptions_(0)
+            if "MusicDL Studio" in (app.localizedName() or "") or (app.bundleIdentifier() or "") == "com.musicdl.studio":
+                app.activateWithOptions_(NSApplicationActivateIgnoringOtherApps)
                 break
-    except Exception: pass
-    try:
-        import subprocess
-        subprocess.run(["open", url], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    except Exception: pass
+    except Exception:
+        pass
 
 def _existing_instance_url() -> str | None:
     """Return the UI URL of an already-running desktop instance, if any."""
@@ -39,6 +36,7 @@ def _kill_previous_instances() -> None:
     """Terminate leftover instances from earlier sessions (e.g. hidden in the menu bar)."""
     import os, signal
     me = os.getpid()
+    parent = os.getppid()
     try:
         out = subprocess.run(["ps", "-ax", "-o", "pid=,command="], capture_output=True, text=True, timeout=5).stdout
     except Exception: return
@@ -50,7 +48,7 @@ def _kill_previous_instances() -> None:
         if "musicdl-tool" not in cmd or "desktop" not in cmd: continue
         try: pid = int(pid_s)
         except ValueError: continue
-        if pid == me: continue
+        if pid == me or pid == parent: continue
         try: os.kill(pid, signal.SIGTERM)
         except Exception: pass
     # 等待旧实例释放端口
@@ -84,24 +82,32 @@ def _install_reopen_handler(on_show: Callable[[], None] | None = None) -> None:
                 _AppDelegate.applicationShouldHandleReopen_hasVisibleWindows_ = _reopen
                 _AppDelegate._musicdl_reopen_patched = True
         except Exception: pass
-        # 同时监听应用激活通知作为兜底（点 Dock 图标激活应用时触发）
-        from Foundation import NSObject, NSNotificationCenter
-        class _ReopenTarget(NSObject):
-            _show = None
-            def onAppActivated_(self, notification):
-                try:
-                    if self._show is not None: self._show()
-                except Exception: pass
-        target = _ReopenTarget.alloc().init()
-        target._show = on_show
-        nc = NSNotificationCenter.defaultCenter()
-        nc.addObserver_selector_name_object_(
-            target, "onAppActivated:", "NSApplicationDidBecomeActiveNotification", None
-        )
-        _REOPEN_TARGET[0] = target  # 防 GC
+        # 仅依赖 applicationShouldHandleReopen_hasVisibleWindows_ 唤醒隐藏窗口，
+        # 不再监听 NSApplicationDidBecomeActiveNotification，避免点菜单栏 ♪ 时误弹出主窗口
     except Exception: pass
 
 _REOPEN_TARGET: list[object | None] = [None]
+
+def _ensure_music_dir_available(music_dir: Path) -> bool:
+    """Prompt the user on macOS if an external /Volumes music directory is not mounted."""
+    parts = music_dir.parts
+    is_external = len(parts) >= 3 and parts[0] == "/" and parts[1] == "Volumes"
+    if not is_external or music_dir.exists():
+        return True
+    vol_name = parts[2]
+    safe_dir = str(music_dir).replace('"', '\\"')
+    while not music_dir.exists():
+        script = (
+            f'display dialog "未检测到外置曲库目录：\\n{safe_dir}\\n\\n'
+            f'请先插入「{vol_name}」后点击重试。" '
+            'with title "MusicDL Studio" '
+            'buttons {"退出", "重试"} default button "重试" cancel button "退出" with icon caution'
+        )
+        proc = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, check=False)
+        if proc.returncode != 0:
+            return False
+    return True
+
 
 def run_desktop_app(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT, music_dir: str | Path = DEFAULT_MUSIC_DIR,) -> int:
     import webview
@@ -109,17 +115,22 @@ def run_desktop_app(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT, music_di
     if existing:
         # 已有实例在运行（通常藏在菜单栏）：直接唤醒它的窗口，不再新开进程
         try:
-            import requests
-            requests.post(f"{existing}api/app/show", timeout=3)
+            import urllib.request as _urllib
+            req = _urllib.Request(f"{existing}api/app/show", data=b'{}', headers={'Content-Type': 'application/json'}, method='POST')
+            _urllib.urlopen(req, timeout=3)
         except Exception: pass
         _show_existing_window(existing)
         return 0
     _kill_previous_instances()
-    state = _WebAppState(music_dir=Path(music_dir))
+    target_dir = Path(music_dir)
+    if not _ensure_music_dir_available(target_dir):
+        print(f"未检测到曲库目录 {target_dir}，已退出。")
+        return 0
+    state = _WebAppState(music_dir=target_dir)
     handler = _make_handler(state)
     try:
-        server = ThreadingHTTPServer((host, port), handler)
-    except OSError: server = ThreadingHTTPServer((host, 0), handler)
+        server = _MusicDLHTTPServer((host, port), handler)
+    except OSError: server = _MusicDLHTTPServer((host, 0), handler)
     state.server_port = int(server.server_address[1])
     url = _local_ui_url(host, state.server_port)
     window_ref: list[object | None] = [None]
@@ -137,19 +148,42 @@ def run_desktop_app(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT, music_di
             NSApplication.sharedApplication().activateIgnoringOtherApps_(True)
         except Exception: pass
 
+    cleanup_done = [False]
+    _cleanup_lock = threading.Lock()
+    def _graceful_cleanup() -> None:
+        with _cleanup_lock:
+            if cleanup_done[0]: return
+            cleanup_done[0] = True
+            try:
+                player = getattr(state, 'player', None)
+                if player is not None:
+                    player.save_playback_state()
+            except Exception: pass
+        try: state.shutdown()
+        except Exception: pass
+        def _shutdown_server():
+            try: server.shutdown()
+            except Exception: pass
+            try: server.server_close()
+            except Exception: pass
+        t = threading.Thread(target=_shutdown_server, daemon=True)
+        t.start()
+        t.join(timeout=1.5)
+
     def _quit_app() -> None:
         allow_close[0] = True
-        # 退出前保存队列 + 当前曲目（os._exit 会绕过正常 shutdown 流程）
-        try: state.player.save_playback_state()
-        except Exception: pass
-        try: state.player.stop()
-        except Exception: pass
+        _graceful_cleanup()
         win = window_ref[0]
         if win is not None:
             try:
                 win.destroy()
             except Exception: pass
-        # 菜单栏“退出”直接结束进程，确保彻底关闭
+        try:
+            from AppKit import NSApplication
+            NSApplication.sharedApplication().terminate_(None)
+            return
+        except Exception:
+            pass
         import os
         os._exit(0)
     menubar = MacOSMenuBarController(state.player, on_show_window=_show_window, on_quit=_quit_app)
@@ -158,8 +192,17 @@ def run_desktop_app(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT, music_di
     _install_reopen_handler(on_show=_show_window)
     threading.Thread(target=server.serve_forever, daemon=True, name="musicdl-http").start()
     print(f"MusicDL Studio Desktop 已启动: {url}\n音乐目录: {state.music_dir}")
+    # 窗口初始底色跟随已保存的主题，避免浅色主题启动时先黑屏闪一下
+    saved_theme = _load_ui_state().get("theme")
+    if saved_theme == "system":
+        try:
+            r = subprocess.run(["defaults", "read", "-g", "AppleInterfaceStyle"], capture_output=True, text=True, timeout=2)
+            saved_theme = "dark" if "dark" in (r.stdout or "").lower() else "light"
+        except Exception:
+            saved_theme = "dark"
+    window_bg = "#f4f5fa" if saved_theme == "light" else "#0e0f15"
     try:
-        win = webview.create_window(title="MusicDL Studio", url=url, width=1360, height=860, min_size=(960, 640), background_color="#0e1015",)
+        win = webview.create_window(title="MusicDL Studio", url=url, width=1360, height=860, min_size=(960, 640), background_color=window_bg,)
         window_ref[0] = win
 
         # 关闭窗口 = 只隐藏窗口，进程继续（音乐继续播，Dock 图标常驻）
@@ -170,6 +213,8 @@ def run_desktop_app(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT, music_di
                 win.hide()
                 return False
             except Exception:
+                try: state.player.save_playback_state()
+                except Exception: pass
                 return True
         win.events.closing += _on_closing
         # 让右键程序坞→退出 / Cmd+Q 能真正终止进程（绕过 pywebview 的窗口关闭检查）
@@ -179,8 +224,7 @@ def run_desktop_app(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT, music_di
             if not hasattr(_AppDelegate, "_musicdl_terminate_patched"):
                 def _should_terminate(self, app):
                     allow_close[0] = True
-                    try: state.player.save_playback_state()
-                    except Exception: pass
+                    _graceful_cleanup()
                     from Foundation import YES
                     return YES
                 _AppDelegate.applicationShouldTerminate_ = _should_terminate
@@ -191,10 +235,5 @@ def run_desktop_app(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT, music_di
         webview.start(func=lambda: menubar.activate(), private_mode=False,
                       storage_path=str(PROJECT_ROOT / "data" / "webview_store"))
     finally:
-        # 只有真正退出（_quit_app 或 webview 结束）才走到这里：保存状态并关闭服务
-        try: state.player.save_playback_state()
-        except Exception: pass
-        state.shutdown()
-        server.shutdown()
-        server.server_close()
+        _graceful_cleanup()
     return 0

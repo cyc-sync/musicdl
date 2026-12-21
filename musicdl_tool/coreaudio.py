@@ -119,7 +119,7 @@ def _has_output_streams(ca: ctypes.CDLL, device_id: int) -> bool:
     if status != 0: return False
     return data_size.value > 0
 
-def find_coreaudio_device_id(device_name: str | None = None) -> int | None:
+def find_coreaudio_device_id(device_name: str | None = None, fallback_to_default: bool = False) -> int | None:
     try:
         ca, cf = _load_frameworks()
         if ca is None or cf is None: return None
@@ -159,6 +159,8 @@ def find_coreaudio_device_id(device_name: str | None = None) -> int | None:
             name = _read_device_name(ca, cf, did)
             if name is None: continue
             if target in name.strip().lower(): return did
+        if not fallback_to_default:
+            return None
         addr = AudioObjectPropertyAddress(mSelector=kAudioHardwarePropertyDefaultOutputDevice, mScope=kAudioObjectPropertyScopeGlobal, mElement=kAudioObjectPropertyElementMain,)
         data_size = ctypes.c_uint32(0)
         status = ca.AudioObjectGetPropertyDataSize(ctypes.c_uint32(kAudioObjectSystemObject), ctypes.byref(addr), 0, None, ctypes.byref(data_size),)
@@ -206,7 +208,7 @@ def get_device_available_sample_rates(device_id: int) -> list[tuple[float, float
         return result
     except Exception: return []
 
-def set_device_sample_rate(device_name: str | None, target_rate: int, wait_timeout: float = 0.4,) -> tuple[bool, float | None, str]:
+def set_device_sample_rate(device_name: str | None, target_rate: int, wait_timeout: float = 1.5,) -> tuple[bool, float | None, str]:
     try:
         if not _IS_DARWIN: return (False, None, "unsupported_platform")
         ca, cf = _load_frameworks()

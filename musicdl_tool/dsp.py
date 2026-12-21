@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
@@ -58,7 +59,8 @@ def read_replaygain_db(path: Path | str, mode: str = "track") -> float | None:
         raw = _lookup_tag(tags, "r128_album_gain")
         if raw is not None:
             try:
-                int_val = int(raw) if not isinstance(raw, (int, float)) else int(raw)
+                rv = raw[0] if isinstance(raw, (list, tuple)) and raw else raw
+                int_val = int(rv) if not isinstance(rv, (int, float)) else int(rv)
                 val = max(-24.0, min(12.0, int_val / 256.0))
                 return val
             except Exception: pass
@@ -71,7 +73,8 @@ def read_replaygain_db(path: Path | str, mode: str = "track") -> float | None:
         raw = _lookup_tag(tags, "r128_track_gain")
         if raw is not None:
             try:
-                int_val = int(raw) if not isinstance(raw, (int, float)) else int(raw)
+                rv = raw[0] if isinstance(raw, (list, tuple)) and raw else raw
+                int_val = int(rv) if not isinstance(rv, (int, float)) else int(rv)
                 val = max(-24.0, min(12.0, int_val / 256.0))
                 return val
             except Exception: pass
@@ -85,7 +88,8 @@ def read_replaygain_db(path: Path | str, mode: str = "track") -> float | None:
     raw = _lookup_tag(tags, "r128_track_gain")
     if raw is not None:
         try:
-            int_val = int(raw) if not isinstance(raw, (int, float)) else int(raw)
+            rv = raw[0] if isinstance(raw, (list, tuple)) and raw else raw
+            int_val = int(rv) if not isinstance(rv, (int, float)) else int(rv)
             val = max(-24.0, min(12.0, int_val / 256.0))
             return val
         except Exception: pass
@@ -95,7 +99,10 @@ def db_to_linear(db: float) -> float:
     return float(10.0 ** (float(db) / 20.0))
 
 def apply_gain_soft_clip(chunk: np.ndarray, linear_gain: float) -> np.ndarray:
+    if chunk.size == 0:
+        return np.ascontiguousarray(chunk, dtype=np.float32)
     x = chunk.astype(np.float32) * np.float32(linear_gain)
+    x = np.nan_to_num(x, nan=0.0, posinf=0.95, neginf=-0.95)
     peak = np.max(np.abs(x))
     if peak > 0.95:
         mask = np.abs(x) > 0.95
@@ -103,12 +110,39 @@ def apply_gain_soft_clip(chunk: np.ndarray, linear_gain: float) -> np.ndarray:
     return np.ascontiguousarray(x, dtype=np.float32)
 
 def compute_replaygain_ebur128(path: Path | str) -> dict[str, float] | None:
+    """Compute ReplayGain using ITU-R BS.1770-4 with K-weighting."""
     import math
     target_sr = 48000
-    block_samples = target_sr // 10 * 4  # 400 ms block
+    block_samples = target_sr // 10 * 4  # 400 ms block = 19200 samples
+    
+    # ITU-R BS.1770-4 K-weighting coefficients at 48kHz
+    # Stage 1: high-shelf filter (pre-filter)
+    stage1_b = [1.53512485958697, -2.69169618940638, 1.19839281085285]
+    stage1_a = [1.0, -1.69065929318241, 0.73248077421585]
+    # Stage 2: RLB high-pass filter
+    stage2_b = [1.0, -2.0, 1.0]
+    stage2_a = [1.0, -1.99004745483398, 0.99007225036621]
+    
+    def biquad_df2t(input: np.ndarray, b: list[float], a: list[float], state: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
+        """Apply biquad filter using Direct Form II Transposed, state carried across frames."""
+        b0, b1, b2 = b
+        a1, a2 = a[1], a[2]
+        if state is None:
+            state = np.zeros(2, dtype=np.float64)
+        out = np.empty_like(input)
+        for i in range(len(input)):
+            xi = float(input[i])
+            yi = b0 * xi + state[0]
+            state[0] = b1 * xi - a1 * yi + state[1]
+            state[1] = b2 * xi - a2 * yi
+            out[i] = yi
+        return out, state
+    
     block_powers: list[float] = []
     peak = 0.0
-    carry = np.empty(0, dtype=np.float32)
+    carry_energy: np.ndarray | None = None  # shape (n_samples,)
+    carry_stage1_state = np.zeros(2, dtype=np.float64)
+    carry_stage2_state = np.zeros(2, dtype=np.float64)
     total_frames = 0
     try:
         container = av.open(str(path))
@@ -116,52 +150,72 @@ def compute_replaygain_ebur128(path: Path | str) -> dict[str, float] | None:
     try:
         stream = next((s for s in container.streams if s.type == "audio"), None)
         if stream is None: return None
-        resampler = av.AudioResampler(format="flt", layout="stereo", rate=target_sr)
+        # Use fltp for planar float output, transpose to (N, 2) interleaved
+        resampler = av.AudioResampler(format="fltp", layout="stereo", rate=target_sr)
         for frame in container.decode(stream):
             for out in resampler.resample(frame):
                 arr = out.to_ndarray()
-                if arr.ndim == 2:
-                    if arr.shape[0] <= 2 and arr.shape[1] > 2:
-                        mono_sq = np.mean(arr.astype(np.float32) ** 2, axis=0)
-                        local_peak = float(np.max(np.abs(arr))) if arr.size else 0.0
-                    else:
-                        mono_sq = np.mean(arr.astype(np.float32) ** 2, axis=1)
-                        local_peak = float(np.max(np.abs(arr))) if arr.size else 0.0
-                else:
-                    flat = arr.astype(np.float32).reshape(-1)
-                    mono_sq = flat ** 2
-                    local_peak = float(np.max(np.abs(flat))) if flat.size else 0.0
+                if arr.size == 0:
+                    continue
+                # arr is (2, N) planar; transpose to (N, 2)
+                if arr.ndim == 2 and arr.shape[0] == 2:
+                    arr = arr.T
+                elif arr.ndim == 1:
+                    # packed interleaved (2*N,) -> reshape(-1, 2)
+                    arr = arr.reshape(-1, 2)
+                local_peak = float(np.max(np.abs(arr)))
                 if local_peak > peak: peak = local_peak
-                total_frames += int(mono_sq.size)
-                if carry.size: mono_sq = np.concatenate((carry, mono_sq))
-                if mono_sq.size >= block_samples:
-                    n_blocks = mono_sq.size // block_samples
-                    usable = mono_sq[: n_blocks * block_samples].reshape(n_blocks, block_samples)
-                    means = np.mean(usable, axis=1)
-                    for m in means:
+                # Apply K-weighting Stage 1 (high shelf) to each channel
+                left_k, carry_stage1_state = biquad_df2t(arr[:, 0], stage1_b, stage1_a, carry_stage1_state)
+                right_k, carry_stage1_state = biquad_df2t(arr[:, 1], stage1_b, stage1_a, carry_stage1_state)
+                # Apply K-weighting Stage 2 (RLB high-pass) to each channel
+                left_f, carry_stage2_state = biquad_df2t(left_k, stage2_b, stage2_a, carry_stage2_state)
+                right_f, carry_stage2_state = biquad_df2t(right_k, stage2_b, stage2_a, carry_stage2_state)
+                # Sum channel energies (NOT mean!)
+                energy = left_f ** 2 + right_f ** 2
+                total_frames += len(energy)
+                if carry_energy is not None:
+                    energy = np.concatenate((carry_energy, energy))
+                if energy.size >= block_samples:
+                    n_blocks = energy.size // block_samples
+                    usable = energy[: n_blocks * block_samples].reshape(n_blocks, block_samples)
+                    block_means = np.mean(usable, axis=1)
+                    for m in block_means:
                         ms = float(m)
                         if ms > 0.0:
                             lufs = -0.691 + 10.0 * math.log10(ms)
-                            if lufs > -70.0: block_powers.append(ms)
-                    carry = mono_sq[n_blocks * block_samples :]
-                else: carry = mono_sq
+                            if lufs > -70.0:
+                                block_powers.append(ms)
+                    carry_energy = energy[n_blocks * block_samples :]
+                else:
+                    carry_energy = energy
+        # Flush remaining
         for out in resampler.resample(None):
             arr = out.to_ndarray()
-            if arr.size:
-                local_peak = float(np.max(np.abs(arr)))
-                if local_peak > peak: peak = local_peak
-                flat_sq = np.mean(arr.astype(np.float32) ** 2, axis=0 if arr.ndim == 2 and arr.shape[0] <= 2 else -1)
-                total_frames += int(flat_sq.size)
-                carry = np.concatenate((carry, flat_sq)) if carry.size else flat_sq
-        if not block_powers and carry.size > 0:
-            ms = float(np.mean(carry))
-            if ms > 0.0:
-                lufs = -0.691 + 10.0 * math.log10(ms)
-                if lufs > -70.0: block_powers.append(ms)
+            if arr.size == 0:
+                continue
+            if arr.ndim == 2 and arr.shape[0] == 2:
+                arr = arr.T
+            elif arr.ndim == 1:
+                arr = arr.reshape(-1, 2)
+            local_peak = float(np.max(np.abs(arr)))
+            if local_peak > peak: peak = local_peak
+            left_k, _ = biquad_df2t(arr[:, 0], stage1_b, stage1_a, np.zeros(2))
+            right_k, _ = biquad_df2t(arr[:, 1], stage1_b, stage1_a, np.zeros(2))
+            left_f, _ = biquad_df2t(left_k, stage2_b, stage2_a, np.zeros(2))
+            right_f, _ = biquad_df2t(right_k, stage2_b, stage2_a, np.zeros(2))
+            energy = left_f ** 2 + right_f ** 2
+            total_frames += len(energy)
+            if carry_energy is not None:
+                carry_energy = np.concatenate((carry_energy, energy))
+            else:
+                carry_energy = energy
     finally: container.close()
     if total_frames == 0 or not block_powers: return None
+    # Absolute gate: > -70.0 LUFS
     ungated_mean = sum(block_powers) / len(block_powers)
     ungated_lufs = -0.691 + 10.0 * math.log10(ungated_mean)
+    # Relative gate: >= ungated - 10.0 LUFS
     rel_gate = ungated_lufs - 10.0
     gated = [p for p in block_powers if (-0.691 + 10.0 * math.log10(p)) >= rel_gate]
     if not gated: return None
@@ -280,10 +334,169 @@ class EqualizerGraph:
                 if pulled: out = np.concatenate(pulled, axis=0).astype(np.float32)
                 else: out = np.zeros((0, 2), dtype=np.float32)
             except Exception: out = chunk
-        if abs(self._preamp_db) >= 0.05: out = apply_gain_soft_clip(out, db_to_linear(self._preamp_db))
+        if out.size > 0 and abs(self._preamp_db) >= 0.05: out = apply_gain_soft_clip(out, db_to_linear(self._preamp_db))
+        elif self._graph is not None and out.size > 0: out = apply_gain_soft_clip(out, 1.0)
         return np.ascontiguousarray(out, dtype=np.float32)
 
     def close(self) -> None:
         self._graph = None
         self._src = None
         self._sink = None
+
+
+_SOXR_AVAILABLE: bool | None = None
+_SWR_HQ_OPTS = (
+    "resampler=swr:filter_type=kaiser:kaiser_beta=16:filter_size=128:"
+    "phase_shift=10:cutoff=0.97:exact_rational=1:internal_sample_fmt=dblp:"
+    "dither_method=none"
+)
+
+
+class HighQualityResampler:
+    """Drop-in replacement for ``av.AudioResampler`` using libsoxr (when built
+    into FFmpeg) or double-precision 128-tap Kaiser ``libswresample``."""
+
+    def __init__(self, rate: int, format: str = "flt", layout: str = "stereo") -> None:
+        self._rate = int(rate)
+        self._format = str(format)
+        self._layout = str(layout)
+        self._key: tuple[str, int, str] | None = None
+        self._graph: av.filter.Graph | None = None
+        self._src: Any = None
+        self._sink: Any = None
+        self._pts: int = 0
+        self._fallback: av.AudioResampler | None = None
+        self._use_fallback: bool = False
+        self.engine: str = "idle"
+
+    def _get_fallback(self) -> av.AudioResampler:
+        if self._fallback is None:
+            self._fallback = av.AudioResampler(
+                format=self._format, layout=self._layout, rate=self._rate
+            )
+        return self._fallback
+
+    def _pull_all(self) -> list[av.AudioFrame]:
+        out: list[av.AudioFrame] = []
+        sink = self._sink
+        if sink is None:
+            return out
+        while True:
+            try:
+                f = sink.pull()
+                if f is None:
+                    break
+                out.append(f)
+            except (av.BlockingIOError, av.EOFError, EOFError):
+                break
+        return out
+
+    def _flush_graph(self) -> list[av.AudioFrame]:
+        if self._graph is None or self._src is None:
+            return []
+        try:
+            self._src.push(None)
+            return self._pull_all()
+        except Exception:
+            return []
+        finally:
+            self._graph = None
+            self._src = None
+            self._sink = None
+            self._key = None
+            self._pts = 0
+
+    def _build_graph(self, src_fmt: str, src_rate: int, src_layout: str) -> bool:
+        global _SOXR_AVAILABLE
+        candidates: list[tuple[str, str]] = []
+        if _SOXR_AVAILABLE is not False:
+            candidates.append(
+                ("soxr", f"{self._rate}:resampler=soxr:precision=28:dither_method=none")
+            )
+        candidates.append(("swr-hq", f"{self._rate}:{_SWR_HQ_OPTS}"))
+        for name, opt in candidates:
+            try:
+                g = av.filter.Graph()
+                abuf = g.add_abuffer(
+                    format=src_fmt,
+                    sample_rate=src_rate,
+                    layout=src_layout,
+                    time_base=f"1/{src_rate}",
+                )
+                ares = g.add("aresample", opt)
+                afmt = g.add(
+                    "aformat",
+                    f"sample_fmts={self._format}:channel_layouts={self._layout}:sample_rates={self._rate}",
+                )
+                sink = g.add("abuffersink")
+                abuf.link_to(ares)
+                ares.link_to(afmt)
+                afmt.link_to(sink)
+                g.configure()
+                if name == "soxr":
+                    _SOXR_AVAILABLE = True
+                self._graph = g
+                self._src = abuf
+                self._sink = sink
+                self._key = (src_fmt, src_rate, src_layout)
+                self._pts = 0
+                self.engine = name
+                return True
+            except Exception:
+                if name == "soxr":
+                    _SOXR_AVAILABLE = False
+        return False
+
+    def resample(self, frame: av.AudioFrame | None) -> list[av.AudioFrame]:
+        if frame is None:
+            if self._graph is not None:
+                return self._flush_graph()
+            if self._fallback is not None:
+                return list(self._fallback.resample(None))
+            return []
+        src_rate = int(frame.sample_rate or self._rate)
+        if src_rate == self._rate and self._graph is None:
+            self.engine = "passthrough"
+            return list(self._get_fallback().resample(frame))
+        if self._use_fallback:
+            self.engine = "swr-default"
+            return list(self._get_fallback().resample(frame))
+        src_fmt = frame.format.name
+        src_layout = frame.layout.name
+        key = (src_fmt, src_rate, src_layout)
+        out: list[av.AudioFrame] = []
+        if self._key != key or self._graph is None:
+            out.extend(self._flush_graph())
+            if src_rate == self._rate:
+                self.engine = "passthrough"
+                out.extend(self._get_fallback().resample(frame))
+                return out
+            if not self._build_graph(src_fmt, src_rate, src_layout):
+                self._use_fallback = True
+                self.engine = "swr-default"
+                out.extend(self._get_fallback().resample(frame))
+                return out
+        try:
+            frame.pts = self._pts
+            frame.time_base = Fraction(1, src_rate)
+            self._pts += int(frame.samples)
+            self._src.push(frame)
+            out.extend(self._pull_all())
+            return out
+        except Exception:
+            self._graph = None
+            self._src = None
+            self._sink = None
+            self._key = None
+            self._use_fallback = True
+            self.engine = "swr-default"
+            frame.pts = None
+            out.extend(self._get_fallback().resample(frame))
+            return out
+
+    def close(self) -> None:
+        self._graph = None
+        self._src = None
+        self._sink = None
+        self._fallback = None
+        self._key = None

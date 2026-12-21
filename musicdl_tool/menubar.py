@@ -34,8 +34,15 @@ if _APPKIT_AVAILABLE:
 
         def onToggleLyrics_(self, sender: Any):
             try:
-                self._controller._show_lyrics = not self._controller._show_lyrics
-                if sender is not None: sender.setState_(1 if self._controller._show_lyrics else 0)
+                self._controller._lock.acquire()
+                try:
+                    self._controller._show_lyrics = not self._controller._show_lyrics
+                    if sender is not None: sender.setState_(1 if self._controller._show_lyrics else 0)
+                    if not self._controller._show_lyrics:
+                        title = self._controller._last_track_title[:24] if self._controller._last_track_title else ""
+                        self._controller._apply_title(f"♪ {title}" if title else "♪")
+                finally:
+                    self._controller._lock.release()
             except Exception: pass
 
         def onShowWindow_(self, _sender: Any):
@@ -98,14 +105,40 @@ class MacOSMenuBarController:
                 self._add_item("退出 MusicDL Studio", "onQuit:", "q")
             self._status_item.setMenu_(self._menu)
             self._activated = True
+            try:
+                st = self._player.get_state()
+                if callable(st):
+                    st = st()
+                status = st.get("status", "")
+                track = st.get("track") or {}
+                title, artist = track.get("title") or "", track.get("artist") or ""
+                header = (f"{title} - {artist}" if artist else title) if (status == "playing" and title) else (f"已暂停: {title}" if status == "paused" and title else ("已暂停" if status == "paused" else "未在播放"))
+                self._header_item.setTitle_(header)
+                self._last_track_title = title if status == "playing" else ""
+                self._apply_title(f"♪ {title[:24]}" if (status == "playing" and title) else "♪")
+            except Exception: pass
         except Exception: pass
 
     def _apply_title(self, title: str) -> None:
-        if not self._activated or self._shutdown or title == self._last_title: return
-        self._last_title = title
+        with self._lock:
+            if not self._activated or self._shutdown or title == self._last_title: return
+            self._last_title = title
+        item = self._status_item
+        if item is None:
+            return
+        def _set() -> None:
+            try:
+                if self._shutdown:
+                    return
+                btn = item.button()
+                if btn is not None:
+                    btn.setTitle_(title)
+            except Exception:
+                pass
         try:
-            if self._status_item is not None and (btn := self._status_item.button()) is not None: AppHelper.callAfter(btn.setTitle_, title)
-        except Exception: pass
+            AppHelper.callAfter(_set)
+        except Exception:
+            pass
 
     def set_lyric_line(self, text: str | None) -> None:
         if not self._show_lyrics or self._shutdown: return
@@ -120,21 +153,30 @@ class MacOSMenuBarController:
         status = state.get("status", "")
         track = state.get("track") or {}
         title, artist = track.get("title") or "", track.get("artist") or ""
-        self._last_track_title = title if status == "playing" else ""
+        with self._lock:
+            self._last_track_title = title if status == "playing" else ""
         if self._activated and self._header_item is not None:
             header = (f"{title} - {artist}" if artist else title) if (status == "playing" and title) else (f"已暂停: {title}" if status == "paused" and title else ("已暂停" if status == "paused" else "未在播放"))
             try:
-                AppHelper.callAfter(self._header_item.setTitle_, header)
+                AppHelper.callAfter(lambda h=header, it=self._header_item: it.setTitle_(h))
             except Exception: pass
         if status == "stopped": self._apply_title("♪")
         elif event_type in ("track_changed", "state_changed"): self._apply_title(f"♪ {title[:24]}" if (status == "playing" and title) else "♪")
 
     def shutdown(self) -> None:
         self._shutdown = True
-        try:
-            if self._status_item is not None: AppHelper.callAfter(NSStatusBar.systemStatusBar().removeStatusItem_, self._status_item)
-        except Exception: pass
+        item = self._status_item
         self._status_item = self._menu = self._header_item = self._play_item = self._lyric_toggle_item = self._target = None
+        if item is not None:
+            def _rm() -> None:
+                try:
+                    NSStatusBar.systemStatusBar().removeStatusItem_(item)
+                except Exception:
+                    pass
+            try:
+                AppHelper.callAfter(_rm)
+            except Exception:
+                pass
 
     def show_window(self) -> None:
         """Bring the app window back to front (used when the Dock icon is clicked while running)."""

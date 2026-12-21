@@ -7,7 +7,7 @@ import subprocess
 import time
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote
+from urllib.parse import unquote, urlparse
 
 import httpx
 from bs4 import BeautifulSoup
@@ -110,8 +110,11 @@ class MusicDLClient:
         self.timeout = timeout
 
     def _port(self) -> int:
-        m = re.search(r":(\d+)", self.base_url)
-        return int(m.group(1)) if m else DEFAULT_PORT
+        try:
+            port = urlparse(self.base_url).port
+            return port if port is not None else DEFAULT_PORT
+        except Exception:
+            return DEFAULT_PORT
 
     def health(self) -> bool:
         try:
@@ -125,8 +128,8 @@ class MusicDLClient:
         if not DEFAULT_BIN.exists(): raise FileNotFoundError(f"music-dl binary not found at {DEFAULT_BIN}")
         DEFAULT_LOG.parent.mkdir(parents=True, exist_ok=True)
         port = str(self._port())
-        log_fp = open(DEFAULT_LOG, "a", encoding="utf-8")
-        subprocess.Popen([str(DEFAULT_BIN), "web", "--no-browser", "-p", port], cwd=str(PROJECT_ROOT), stdout=log_fp, stderr=subprocess.STDOUT, start_new_session=True,)
+        with open(DEFAULT_LOG, "a", encoding="utf-8") as log_fp:
+            subprocess.Popen([str(DEFAULT_BIN), "web", "--no-browser", "-p", port], cwd=str(PROJECT_ROOT), stdout=log_fp, stderr=subprocess.STDOUT, start_new_session=True,)
         deadline = time.time() + wait_seconds
         while time.time() < deadline:
             if self.health(): return True
@@ -310,6 +313,11 @@ class MusicDLClient:
                     target = dest / f"{_sanitize_filename(base)}{ext}"
                 part = target.with_suffix(target.suffix + ".part")
                 resumed = (r.status_code == 206 and existing_size > 0 and part == hint_part and part.exists())
+                # Verify Content-Range header for resumed downloads (if present)
+                if resumed:
+                    cr = r.headers.get("content-range")
+                    if cr is not None and not cr.startswith(f"bytes {existing_size}-"):
+                        resumed = False
                 if resumed:
                     total = existing_size
                     if expected_total is not None: expected_total = existing_size + expected_total
@@ -318,16 +326,26 @@ class MusicDLClient:
                     total = 0
                     mode = "wb"
                 if progress_cb is not None: progress_cb(total, expected_total)
-                with open(part, mode) as fp:
-                    for chunk in r.iter_bytes(chunk_size=65536):
-                        if chunk:
-                            fp.write(chunk)
-                            total += len(chunk)
-                            if progress_cb is not None: progress_cb(total, expected_total)
-        if total < 10_000:
+                new_bytes = 0
+                try:
+                    with open(part, mode) as fp:
+                        for chunk in r.iter_bytes(chunk_size=65536):
+                            if chunk:
+                                fp.write(chunk)
+                                total += len(chunk)
+                                new_bytes += len(chunk)
+                                if progress_cb is not None: progress_cb(total, expected_total)
+                except Exception:
+                    part.unlink(missing_ok=True)
+                    raise
+        if total < 10_000 or (resumed and new_bytes == 0 and expected_total is not None and total < expected_total):
             part.unlink(missing_ok=True)
             raise RuntimeError(f"Downloaded file too small ({total} bytes); likely failed or blocked")
-        audio = MutagenFile(str(part))
+        try:
+            audio = MutagenFile(str(part))
+        except Exception:
+            part.unlink(missing_ok=True)
+            raise
         if audio is None or getattr(audio, "info", None) is None:
             part.unlink(missing_ok=True)
             raise RuntimeError(f"Downloaded file is not a valid audio stream ({target.name})")

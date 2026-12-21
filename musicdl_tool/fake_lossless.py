@@ -78,7 +78,7 @@ def plan_replacements(
     engine: str = "pymusicdl",
     base_url: str | None = None,
 ) -> dict[str, Any]:
-    root = Path(music_dir)
+    root = Path(music_dir).resolve()
     flagged = load_flagged_rows(csv_path, grades=grades)
     if limit is not None: flagged = flagged[:limit]
     if engine in ("go", "both"): MusicDLClient(base_url=base_url).ensure_server()
@@ -99,7 +99,17 @@ def plan_replacements(
     for idx, row in enumerate(flagged, 1):
         filename = row["文件"]
         if filename in done_files: continue
-        fpath = root / filename
+        # Validate path is strictly inside music_dir
+        fpath_rel = Path(filename)
+        if ".." in fpath_rel.parts:
+            print(f"[{idx}/{len(flagged)}] {filename} -> SKIPPED_INVALID_PATH", flush=True)
+            continue
+        fpath = root / fpath_rel
+        try:
+            fpath.resolve().relative_to(root)
+        except ValueError:
+            print(f"[{idx}/{len(flagged)}] {filename} -> SKIPPED_TRAVERSAL", flush=True)
+            continue
         tags = read_tags(fpath) if fpath.exists() else {}
         artist, title = _guess_artist_title(filename, tags)
         dur = None
@@ -175,7 +185,7 @@ def execute_replacements(
     max_duration_diff_s: float = 6.0,
 ) -> dict[str, Any]:
     plan = json.loads(Path(plan_path).read_text(encoding="utf-8"))
-    root = Path(music_dir)
+    root = Path(music_dir).resolve()
     backup = Path(backup_dir)
     staging = DEFAULT_STAGING_DIR
     client = MusicDLClient()
@@ -191,7 +201,17 @@ def execute_replacements(
         if best.get("quality_tier", -1) < min_quality_tier:
             results.append({"file": entry["file"], "status": f"skipped_low_tier_{best.get('quality_tier')}"})
             continue
-        old_path = root / entry["file"]
+        # Validate path is strictly inside music_dir
+        rel_entry = Path(entry["file"])
+        if ".." in rel_entry.parts:
+            results.append({"file": entry["file"], "status": "skipped_invalid_path"})
+            continue
+        old_path = root / rel_entry
+        try:
+            old_path.resolve().relative_to(root)
+        except ValueError:
+            results.append({"file": entry["file"], "status": "skipped_traversal"})
+            continue
         if dry_run:
             results.append(
                 {
@@ -205,9 +225,14 @@ def execute_replacements(
             continue
         staging.mkdir(parents=True, exist_ok=True)
         old_tags = read_tags(old_path) if old_path.exists() else {}
-        if best.get("engine") == "pymusicdl" or best.get("download_url"):
-            staged_file = PyMusicDLClient().download(best, dest_dir=staging, filename=Path(entry["file"]).stem)
-        else: staged_file = client.download(best, dest_dir=staging, filename=Path(entry["file"]).stem, embed=True)
+        try:
+            if best.get("engine") == "pymusicdl" or best.get("download_url"):
+                staged_file = PyMusicDLClient().download(best, dest_dir=staging, filename=Path(entry["file"]).stem)
+            else:
+                staged_file = client.download(best, dest_dir=staging, filename=Path(entry["file"]).stem, embed=True)
+        except Exception as exc:
+            results.append({"file": entry["file"], "status": "download_error", "error": str(exc)})
+            continue
         chk = check_lossless(staged_file)
         if not allow_unverified and chk["verdict"] != "likely_lossless":
             staged_file.unlink(missing_ok=True)
@@ -237,11 +262,38 @@ def execute_replacements(
             try:
                 write_tags(staged_file, preserve)
             except Exception: pass
-        new_file = root / staged_file.name
-        if old_path.exists() and old_path.resolve() != new_file.resolve():
-            backup.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(old_path), str(backup / old_path.name))
-        shutil.move(str(staged_file), str(new_file))
+        new_file = old_path.parent / staged_file.name
+        backup_path = backup / rel_entry
+        staged_tmp = new_file.parent / f".{new_file.name}.replacetmp"
+        # ALWAYS backup if old_path exists and backup_path differs from old_path
+        if old_path.exists() and backup_path.resolve() != old_path.resolve():
+            backup_path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(str(old_path), str(backup_path))
+        try:
+            new_file.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(str(staged_file), str(staged_tmp))
+            with open(staged_tmp, "rb") as _fp:
+                import os as _os
+                _os.fsync(_fp.fileno())
+            import os as _os
+            _os.replace(staged_tmp, new_file)
+            if old_path.exists() and old_path.resolve() != new_file.resolve():
+                old_path.unlink(missing_ok=True)
+            staged_file.unlink(missing_ok=True)
+        except Exception as exc:
+            try:
+                staged_tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            # If backup exists and old_path doesn't exist, restore from backup
+            if backup_path.exists():
+                try:
+                    if not old_path.exists():
+                        shutil.copy2(str(backup_path), str(old_path))
+                except Exception:
+                    pass
+            results.append({"file": entry["file"], "status": "replace_error", "error": str(exc)})
+            continue
         results.append(
             {
                 "file": entry["file"],

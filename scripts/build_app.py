@@ -136,9 +136,14 @@ def build_app() -> Path:
 
     launcher = macos_dir / APP_NAME
     launcher.write_text(
-        f"""#!/bin/zsh
+        f"""#!/bin/zsh -f
+export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+export LANG="${{LANG:-en_US.UTF-8}}"
 cd "{PROJECT_ROOT}" || exit 1
 mkdir -p data
+if [ -f data/desktop.log ] && [ "$(stat -f%z data/desktop.log 2>/dev/null || echo 0)" -gt 5242880 ]; then
+  mv -f data/desktop.log data/desktop.log.prev
+fi
 exec "{PROJECT_ROOT}/.venv/bin/musicdl-tool" desktop >> data/desktop.log 2>&1
 """,
         encoding="utf-8",
@@ -149,6 +154,11 @@ exec "{PROJECT_ROOT}/.venv/bin/musicdl-tool" desktop >> data/desktop.log 2>&1
         master_png = Path(td) / "master_1024.png"
         _generate_icon_png(master_png, 1024)
         _build_icns(master_png, res_dir / "AppIcon.icns")
+
+    try:
+        subprocess.run(["codesign", "--force", "--deep", "--sign", "-", str(APP_BUNDLE)], check=False)
+    except Exception:
+        pass
 
     print(f"Built {APP_BUNDLE}")
     return APP_BUNDLE

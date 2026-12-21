@@ -48,6 +48,12 @@ def _quality_tier(ext: str, file_size_bytes: int, duration_s: float) -> int:
     if e in HIGH_LOSSY_EXTS: return 1
     return 0
 
+_ALBUM_PARENS_RE = re.compile(r"[\(\[（【][^\)\]）】]*[\)\]）】]")
+
+def _norm_album(s: str) -> str:
+    stripped = _ALBUM_PARENS_RE.sub("", str(s or ""))
+    return _norm_text(stripped)
+
 class PyMusicDLClient:
     def __init__(self, sources: list[str] | None = None, search_size_per_source: int = 3):
         self.sources = _normalize_sources(sources)
@@ -66,14 +72,9 @@ class PyMusicDLClient:
 
     def search(self, query: str, sources: list[str] | None = None) -> list[dict[str, Any]]:
         use_sources = _normalize_sources(sources) if sources else self.sources
-        logger = logging.getLogger("musicdl")
-        prev_level = logger.level
-        logger.setLevel(logging.CRITICAL)
-        try:
-            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-                client = self._build_client(use_sources)
-                raw_results = client.search(query)
-        finally: logger.setLevel(prev_level)
+        logging.getLogger("musicdl").setLevel(logging.CRITICAL)
+        client = self._build_client(use_sources)
+        raw_results = client.search(query)
         items: list[dict[str, Any]] = []
         for src_name, songs in (raw_results or {}).items():
             for s in songs or []:
@@ -112,7 +113,14 @@ class PyMusicDLClient:
                 )
         return items
     @staticmethod
-    def score_match(song: dict[str, Any], query: str, title: str | None = None, artist: str | None = None, expected_duration: float | None = None,) -> float:
+    def score_match(
+        song: dict[str, Any],
+        query: str,
+        title: str | None = None,
+        artist: str | None = None,
+        expected_duration: float | None = None,
+        expected_album: str | None = None,
+    ) -> float:
         cand_name = _norm_text(song.get("name", ""))
         cand_artist = _norm_text(song.get("artist", ""))
         raw_name_lower = (song.get("name") or "").lower()
@@ -121,13 +129,14 @@ class PyMusicDLClient:
         target_title = _norm_text(title or "")
         target_artist = _norm_text(artist or "")
         q_norm = _norm_text(query)
+        target_context_lower = f"{title or ''} {expected_album or ''}".lower()
         if target_title:
             if cand_name == target_title: score += 55.0
             elif target_title in cand_name or cand_name in target_title: score += 32.0
             else: score -= 15.0
             for kw in COVER_KEYWORDS:
-                if (kw in raw_name_lower or kw in cand_name) and kw not in (title or "").lower(): score -= 40.0
-                if kw in ("remix", "live", "现场", "ktv", "伴奏") and kw in raw_alb_lower and kw not in (title or "").lower(): score -= 20.0
+                if (kw in raw_name_lower or kw in cand_name) and kw not in target_context_lower: score -= 40.0
+                if kw in ("remix", "live", "现场", "ktv", "伴奏") and kw in raw_alb_lower and kw not in target_context_lower: score -= 20.0
         elif q_norm:
             if q_norm in cand_name or q_norm in (cand_artist + cand_name): score += 35.0
             elif cand_name and cand_name in q_norm: score += 20.0
@@ -137,6 +146,13 @@ class PyMusicDLClient:
             if cand_artist == target_artist: score += 40.0
             elif target_artist in cand_artist or cand_artist in target_artist: score += 22.0
             else: score -= 25.0
+        if expected_album:
+            target_alb = _norm_album(expected_album)
+            cand_alb = _norm_album(song.get("album", ""))
+            if target_alb and cand_alb:
+                if cand_alb == target_alb: score += 45.0
+                elif len(target_alb) >= 2 and len(cand_alb) >= 2 and (target_alb in cand_alb or cand_alb in target_alb): score += 35.0
+                else: score -= 30.0
         if expected_duration and song.get("duration"):
             diff = abs(float(song["duration"]) - float(expected_duration))
             if diff <= 3: score += 25.0
@@ -247,6 +263,10 @@ class PyMusicDLClient:
                     except ValueError: expected_total = None
                 resumed = r.status_code == 206 and existing_size > 0
                 if resumed:
+                    cr = r.headers.get("content-range")
+                    if cr is not None and not cr.startswith(f"bytes {existing_size}-"):
+                        resumed = False
+                if resumed:
                     total = existing_size
                     if expected_total is not None: expected_total = existing_size + expected_total
                     mode = "ab"
@@ -261,16 +281,24 @@ class PyMusicDLClient:
                             if val > 0: expected_total = val
                         except (TypeError, ValueError): expected_total = None
                 if progress_cb is not None: progress_cb(total, expected_total)
-                with open(part, mode) as fp:
-                    for chunk in r.iter_bytes(chunk_size=131072):
-                        if chunk:
-                            fp.write(chunk)
-                            total += len(chunk)
-                            if progress_cb is not None: progress_cb(total, expected_total)
+                try:
+                    with open(part, mode) as fp:
+                        for chunk in r.iter_bytes(chunk_size=131072):
+                            if chunk:
+                                fp.write(chunk)
+                                total += len(chunk)
+                                if progress_cb is not None: progress_cb(total, expected_total)
+                except Exception:
+                    part.unlink(missing_ok=True)
+                    raise
         if total < 50_000:
             part.unlink(missing_ok=True)
             raise RuntimeError(f"Downloaded file too small ({total} bytes); likely blocked or invalid")
-        audio = MutagenFile(str(part))
+        try:
+            audio = MutagenFile(str(part))
+        except Exception:
+            part.unlink(missing_ok=True)
+            raise
         if audio is None or getattr(audio, "info", None) is None:
             part.unlink(missing_ok=True)
             raise RuntimeError(f"Downloaded file is not a valid audio file ({target.name})")

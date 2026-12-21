@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import threading
 import unicodedata
 import uuid
@@ -14,6 +15,7 @@ from typing import Any
 from urllib.parse import unquote
 
 from .client import PROJECT_ROOT
+from .storage_utils import atomic_write_json, is_music_volume_available
 from .tags import AUDIO_EXTS, SKIP_DIRS
 
 DEFAULT_PLAYLISTS_PATH = PROJECT_ROOT / "data" / "playlists.json"
@@ -24,6 +26,70 @@ def _now_iso() -> str:
 
 def _nfc(text: str) -> str:
     return unicodedata.normalize("NFC", text)
+
+
+def _track_exists_on_disk(entry: str, music_dir: Path | None) -> bool:
+    raw = str(entry or "").strip()
+    if not raw:
+        return False
+    p = Path(raw)
+    candidates = [p] if p.is_absolute() else ([Path(music_dir) / p] if music_dir is not None else [p])
+    for cand in candidates:
+        if cand.exists():
+            return True
+        s = str(cand)
+        for form in ("NFC", "NFD"):
+            alt = Path(unicodedata.normalize(form, s))
+            if alt.exists():
+                return True
+    return False
+
+
+def parse_m3u_file(m3u_path: Path | str, music_dir: Path | None = None) -> tuple[list[str], int]:
+    """Parse a local .m3u / .m3u8 file and return ``(resolved_tracks, skipped_missing)``."""
+    src = Path(m3u_path).expanduser().resolve()
+    if not src.exists() or not src.is_file():
+        raise FileNotFoundError(f"歌单文件不存在: {m3u_path}")
+    try:
+        text = src.read_text(encoding="utf-8-sig")
+    except UnicodeDecodeError:
+        text = src.read_text(encoding="gb18030", errors="replace")
+    parent = src.parent
+    base = Path(music_dir).resolve() if music_dir is not None else None
+    tracks: list[str] = []
+    seen: set[str] = set()
+    skipped = 0
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("file://"):
+            line = unquote(line[7:])
+        cand_path = Path(line).expanduser()
+        found: Path | None = None
+        probes = [cand_path] if cand_path.is_absolute() else [parent / cand_path]
+        if not cand_path.is_absolute() and base is not None:
+            probes.append(base / cand_path)
+        for probe in probes:
+            if probe.exists() and probe.is_file():
+                found = probe
+                break
+            ps = str(probe)
+            for form in ("NFC", "NFD"):
+                alt = Path(unicodedata.normalize(form, ps))
+                if alt.exists() and alt.is_file():
+                    found = alt
+                    break
+            if found is not None:
+                break
+        if found is None or found.suffix.lower() not in AUDIO_EXTS:
+            skipped += 1
+            continue
+        norm = normalize_track_path(found, base)
+        if norm not in seen:
+            seen.add(norm)
+            tracks.append(norm)
+    return tracks, skipped
 
 def normalize_track_path(path: Path | str, music_dir: Path | None = None) -> str:
     resolved = Path(path).expanduser().resolve()
@@ -100,16 +166,35 @@ class PlaylistStore:
                     self._favorites = []
                     self._recent = []
             except (OSError, json.JSONDecodeError):
-                self._playlists = []
-                self._favorites = []
-                self._recent = []
+                bak = self.storage_path.with_suffix(".json.bak")
+                recovered = False
+                if bak.exists():
+                    try:
+                        data = json.loads(bak.read_text(encoding="utf-8"))
+                        pls = data.get("playlists") if isinstance(data, dict) else data
+                        self._playlists = pls if isinstance(pls, list) else []
+                        if isinstance(data, dict):
+                            favs = data.get("favorites")
+                            rec = data.get("recent")
+                            self._favorites = [str(f) for f in favs if f] if isinstance(favs, list) else []
+                            self._recent = [str(f) for f in rec if f] if isinstance(rec, list) else []
+                        else:
+                            self._favorites = []
+                            self._recent = []
+                        recovered = True
+                    except (OSError, json.JSONDecodeError): pass
+                if not recovered:
+                    self._playlists = []
+                    self._favorites = []
+                    self._recent = []
 
     def _save_locked(self) -> None:
         self.storage_path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {"version": 1, "playlists": self._playlists, "favorites": self._favorites, "recent": self._recent,}
-        tmp = self.storage_path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp, self.storage_path)
+        payload = {"version": 1, "playlists": self._playlists, "favorites": self._favorites, "recent": self._recent}
+        if self.storage_path.exists():
+            try: shutil.copy2(self.storage_path, self.storage_path.with_suffix(".json.bak"))
+            except OSError: pass
+        atomic_write_json(self.storage_path, payload)
 
     def _build_music_lookup(self) -> tuple[dict[str, str], dict[str, str]]:
         by_rel: dict[str, str] = {}
@@ -218,7 +303,17 @@ class PlaylistStore:
                     }
             return None
 
-    def create_playlist(self, name: str, tracks: list[str] | None = None) -> dict[str, Any]:
+    def export_m3u8(self, playlist_id: str) -> tuple[str, str]:
+        """Return (name, m3u8_content) for the given playlist; raises FileNotFoundError if absent."""
+        with self._lock:
+            for p in self._playlists:
+                if str(p.get("id")) == str(playlist_id):
+                    name = str(p.get("name") or "")
+                    tracks = list(p.get("tracks") or [])
+                    return name, "#EXTM3U\n" + "\n".join(str(t) for t in tracks) + ("\n" if tracks else "")
+        raise FileNotFoundError(f"歌单不存在: {playlist_id}")
+
+    def create_playlist(self, name: str, tracks: list[str] | None = None, source: str = "local") -> dict[str, Any]:
         clean_name = (name or "").strip()
         if not clean_name: raise ValueError("歌单名称不能为空")
         dedup: list[str] = []
@@ -228,7 +323,7 @@ class PlaylistStore:
             if fs and fs not in seen:
                 seen.add(fs)
                 dedup.append(fs)
-        pl_obj = {"id": f"pl_{uuid.uuid4().hex[:12]}", "name": clean_name, "source": "local", "tracks": dedup, "updated_at": _now_iso(),}
+        pl_obj = {"id": f"pl_{uuid.uuid4().hex[:12]}", "name": clean_name, "source": str(source or "local").strip() or "local", "tracks": dedup, "updated_at": _now_iso(),}
         with self._lock:
             self._playlists.append(pl_obj)
             self._save_locked()
@@ -274,6 +369,23 @@ class PlaylistStore:
                     return {"id": p["id"], "name": p["name"], "added": added, "track_count": len(tracks), "updated_at": p["updated_at"],}
         raise FileNotFoundError(f"歌单不存在: {playlist_id}")
 
+    def set_tracks(self, playlist_id: str, files: list[str]) -> dict[str, Any]:
+        dedup: list[str] = []
+        seen: set[str] = set()
+        for f in files:
+            fs = str(f or "").strip()
+            if fs and fs not in seen:
+                seen.add(fs)
+                dedup.append(fs)
+        with self._lock:
+            for p in self._playlists:
+                if str(p.get("id")) == str(playlist_id):
+                    p["tracks"] = dedup
+                    p["updated_at"] = _now_iso()
+                    self._save_locked()
+                    return {"id": p["id"], "name": p["name"], "track_count": len(dedup), "updated_at": p["updated_at"]}
+        raise FileNotFoundError(f"歌单不存在: {playlist_id}")
+
     def remove_tracks(self, playlist_id: str, files: list[str] | None = None, indices: list[int] | None = None,) -> dict[str, Any]:
         file_set = {str(f) for f in (files or []) if f}
         idx_set = {int(i) for i in (indices or []) if isinstance(i, int) or str(i).isdigit()}
@@ -303,15 +415,80 @@ class PlaylistStore:
                     return {"id": p["id"], "name": p["name"], "track_count": len(tracks), "updated_at": p["updated_at"]}
         raise FileNotFoundError(f"歌单不存在: {playlist_id}")
 
+    def reorder_playlists(self, from_index: int, to_index: int) -> list[dict[str, Any]]:
+        with self._lock:
+            n = len(self._playlists)
+            if not (0 <= from_index < n and 0 <= to_index < n):
+                raise ValueError(f"歌单列表索引越界: {from_index} -> {to_index}")
+            if from_index != to_index:
+                self._playlists.insert(to_index, self._playlists.pop(from_index))
+                self._save_locked()
+            return [
+                {
+                    "id": str(p.get("id") or ""),
+                    "name": str(p.get("name") or ""),
+                    "track_count": len(p.get("tracks") or []),
+                    "source": str(p.get("source") or "local"),
+                    "updated_at": p.get("updated_at"),
+                }
+                for p in self._playlists
+            ]
+
+    def prune_missing_tracks(self, playlist_id: str) -> dict[str, Any]:
+        if not is_music_volume_available(self.music_dir):
+            raise FileNotFoundError(f"曲库目录未挂载: {self.music_dir}")
+        with self._lock:
+            for p in self._playlists:
+                if str(p.get("id")) == str(playlist_id):
+                    old_tracks: list[str] = list(p.get("tracks") or [])
+                    kept = [t for t in old_tracks if _track_exists_on_disk(t, self.music_dir)]
+                    removed = len(old_tracks) - len(kept)
+                    if removed > 0:
+                        p["tracks"] = kept
+                        p["updated_at"] = _now_iso()
+                        self._save_locked()
+                    return {"id": p["id"], "name": p["name"], "removed": removed, "track_count": len(kept)}
+        raise FileNotFoundError(f"歌单不存在: {playlist_id}")
+
+    def sync_with_library(self, playlist_id: str) -> dict[str, Any]:
+        """Prune missing tracks and append audio files from ``music_dir/单曲`` (or ``music_dir`` if absent) not yet present."""
+        if not is_music_volume_available(self.music_dir):
+            raise FileNotFoundError(f"曲库目录未挂载: {self.music_dir}")
+        singles_dir = self.music_dir / "单曲"
+        scan_root = singles_dir if singles_dir.is_dir() else self.music_dir
+        disk_files = scan_folder_audio_files(scan_root, music_dir=self.music_dir, recursive=True)
+        with self._lock:
+            for p in self._playlists:
+                if str(p.get("id")) == str(playlist_id):
+                    old_tracks: list[str] = list(p.get("tracks") or [])
+                    kept = [t for t in old_tracks if _track_exists_on_disk(t, self.music_dir)]
+                    removed = len(old_tracks) - len(kept)
+                    seen_nfc = {_nfc(t) for t in kept}
+                    added = 0
+                    for f in disk_files:
+                        nf = _nfc(f)
+                        if nf not in seen_nfc:
+                            seen_nfc.add(nf)
+                            kept.append(f)
+                            added += 1
+                    if removed > 0 or added > 0:
+                        p["tracks"] = kept
+                        p["updated_at"] = _now_iso()
+                        self._save_locked()
+                    return {"id": p["id"], "name": p["name"], "added": added, "removed": removed, "track_count": len(kept)}
+        raise FileNotFoundError(f"歌单不存在: {playlist_id}")
+
     def list_favorites(self) -> list[str]:
         with self._lock: return list(self._favorites)
 
     def toggle_favorite(self, file: str) -> tuple[bool, list[str]]:
         fs = str(file or "").strip()
         if not fs: raise ValueError("缺少文件路径")
+        nfs = _nfc(fs)
         with self._lock:
-            if fs in self._favorites:
-                self._favorites.remove(fs)
+            match = next((x for x in self._favorites if _nfc(x) == nfs), None)
+            if match is not None:
+                self._favorites.remove(match)
                 favorited = False
             else:
                 self._favorites.insert(0, fs)
@@ -325,8 +502,9 @@ class PlaylistStore:
     def record_recent(self, file: str, max_items: int = 100) -> list[str]:
         fs = str(file or "").strip()
         if not fs: return self.list_recent()
+        nfs = _nfc(fs)
         with self._lock:
-            if fs in self._recent: self._recent.remove(fs)
+            self._recent = [x for x in self._recent if _nfc(x) != nfs]
             self._recent.insert(0, fs)
             if len(self._recent) > max_items: self._recent = self._recent[:max_items]
             self._save_locked()

@@ -241,9 +241,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--allow-preview", action="store_true")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(func=cmd_best)
+    default_dl_dir = DEFAULT_MUSIC_DIR / "单曲" if (DEFAULT_MUSIC_DIR / "单曲").is_dir() else DEFAULT_MUSIC_DIR
     sp = sub.add_parser("download", help="Find best source and download to directory")
     sp.add_argument("query")
-    sp.add_argument("--dest", default=str(DEFAULT_MUSIC_DIR))
+    sp.add_argument("--dest", default=str(default_dl_dir))
     sp.add_argument("--filename", help="Optional output base filename (without ext)")
     sp.add_argument("--title")
     sp.add_argument("--artist")

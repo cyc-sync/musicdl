@@ -7,11 +7,13 @@ import re
 import sqlite3
 import threading
 import time
+import unicodedata
 from pathlib import Path
 from typing import Any
 
 from .client import PROJECT_ROOT
-from .tags import AUDIO_EXTS, detect_issues, read_tags
+from .storage_utils import is_music_volume_available, normalize_track_key, probe_unicode_path
+from .tags import AUDIO_EXTS, SKIP_DIRS, detect_issues, read_tags
 
 DEFAULT_LIBRARY_DB_PATH = PROJECT_ROOT / "data" / "library.db"
 
@@ -26,17 +28,59 @@ def _parse_leading_int(val: str) -> int:
     if m: return int(m.group(1))
     return 0
 
+def _norm_search(text: str | None) -> str:
+    return unicodedata.normalize("NFC", str(text or "")).lower()
+
+def _search_tokens(query: str) -> tuple[str, list[str]]:
+    full = _norm_search(query).strip()
+    if not full:
+        return "", []
+    return full, [tok for tok in full.split() if tok]
+
+def _score_track_match(row: sqlite3.Row, full_q: str, tokens: list[str]) -> int:
+    title = _norm_search(row["title"])
+    artist = _norm_search(row["artist"])
+    album = _norm_search(row["album"])
+    albumartist = _norm_search(row["albumartist"])
+    stem = _norm_search(Path(str(row["file"] or "")).stem)
+    score = 0
+    for tok in tokens:
+        if tok in title:
+            score += 30
+        elif tok in artist:
+            score += 25
+        elif tok in album or tok in albumartist:
+            score += 15
+        elif tok in stem:
+            score += 5
+        else:
+            return 0
+    if title == full_q:
+        score += 120
+    elif artist == full_q:
+        score += 100
+    elif album == full_q:
+        score += 70
+    elif title.startswith(full_q):
+        score += 60
+    elif artist.startswith(full_q):
+        score += 50
+    elif album.startswith(full_q):
+        score += 30
+    return score
+
 class LibraryIndex:
 
     def __init__(self, music_dir: Path | str, db_path: Path | str | None = None, manifest_path: Path | str | None = None,) -> None:
         self.music_dir = Path(music_dir)
         self._db_path = Path(db_path) if db_path else DEFAULT_LIBRARY_DB_PATH
         self._manifest_path = Path(manifest_path) if manifest_path else None
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(str(self._db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL;")
+        self._conn.execute("PRAGMA busy_timeout=5000;")
         self._init_schema()
         if self._manifest_path and self._manifest_path.exists():
             with self._lock:
@@ -101,8 +145,8 @@ class LibraryIndex:
                 if not file_path: continue
                 issues = entry.get("issues", [])
                 issues_json = json.dumps(issues, ensure_ascii=False)
-                tracknumber = str(entry.get("tracknumber", ""))
-                discnumber = str(entry.get("discnumber", ""))
+                tracknumber = str(entry.get("tracknumber") or "")
+                discnumber = str(entry.get("discnumber") or "")
                 self._conn.execute("""
                     INSERT OR REPLACE INTO tracks (
                         file, mtime, size_bytes, ext, sample_rate, bits_per_sample,
@@ -120,19 +164,19 @@ class LibraryIndex:
                     int(entry.get("bits_per_sample") or 0),
                     int(entry.get("bitrate") or 0),
                     float(entry.get("duration") or 0),
-                    str(entry.get("title", "")),
-                    str(entry.get("artist", "")),
-                    str(entry.get("album", "")),
-                    str(entry.get("albumartist", "")),
+                    str(entry.get("title") or ""),
+                    str(entry.get("artist") or ""),
+                    str(entry.get("album") or ""),
+                    str(entry.get("albumartist") or ""),
                     tracknumber,
                     discnumber,
                     _parse_leading_int(tracknumber),
                     _parse_leading_int(discnumber),
-                    str(entry.get("date", "")),
-                    str(entry.get("genre", "")),
-                    int(entry.get("has_cover", 0)),
+                    str(entry.get("date") or ""),
+                    str(entry.get("genre") or ""),
+                    int(bool(entry.get("has_cover"))),
                     issues_json,
-                    str(entry.get("error", "")),
+                    str(entry.get("error") or ""),
                     entry.get("lossless_verdict"),
                     entry.get("lossless_cutoff_hz"),
                     now,
@@ -204,6 +248,7 @@ class LibraryIndex:
         error: str,
         lossless_verdict: str | None,
         lossless_cutoff_hz: float | None,
+        commit: bool = True,
     ) -> None:
         now = time.time()
         with self._lock:
@@ -222,38 +267,77 @@ class LibraryIndex:
                 date, genre, has_cover, issues_json, error,
                 lossless_verdict, lossless_cutoff_hz, now,
             ))
-            self._conn.commit()
+            if commit:
+                self._conn.commit()
 
-    def sync(self, force_full: bool = False) -> dict[str, Any]:
+    def sync(self, force_full: bool = False, allow_empty_wipe: bool = False) -> dict[str, Any]:
         added = 0
         updated = 0
         removed = 0
-        disk_files: dict[str, os.stat_result] = {}
         music_dir = self.music_dir
-        if music_dir.exists():
-            for root, _dirs, filenames in os.walk(music_dir):
-                for fname in filenames:
-                    if fname.startswith(".") or fname.startswith("._"): continue
-                    fpath = Path(root) / fname
-                    if fpath.suffix.lower() not in AUDIO_EXTS: continue
-                    rel = str(fpath.relative_to(music_dir))
-                    try:
-                        st = fpath.stat()
-                    except OSError: continue
-                    disk_files[rel] = st
-        with self._lock: rows = self._conn.execute("SELECT file, mtime, size_bytes, lossless_verdict, lossless_cutoff_hz FROM tracks").fetchall()
-        existing: dict[str, tuple[float, int, str | None, float | None]] = {}
-        for row in rows: existing[row["file"]] = (row["mtime"], row["size_bytes"], row["lossless_verdict"], row["lossless_cutoff_hz"],)
-        for rel, st in disk_files.items():
-            abs_path = music_dir / rel
+        if not is_music_volume_available(music_dir):
+            with self._lock:
+                total = self._conn.execute("SELECT COUNT(*) FROM tracks").fetchone()[0]
+            return {
+                "added": 0,
+                "updated": 0,
+                "removed": 0,
+                "total_tracks": total,
+                "scanned_at": self._get_meta("scanned_at"),
+                "skipped": "volume_offline",
+            }
+        disk_files: dict[str, tuple[os.stat_result, Path]] = {}
+        for root, _dirs, filenames in os.walk(music_dir):
+            _dirs[:] = [d for d in _dirs if d not in SKIP_DIRS and not d.startswith(".")]
+            for fname in filenames:
+                if fname.startswith(".") or fname.startswith("._"): continue
+                fpath = Path(root) / fname
+                if fpath.suffix.lower() not in AUDIO_EXTS: continue
+                rel = normalize_track_key(str(fpath.relative_to(music_dir)))
+                try:
+                    st = fpath.stat()
+                except OSError: continue
+                disk_files[rel] = (st, fpath)
+        with self._lock:
+            rows = self._conn.execute("SELECT file, mtime, size_bytes, lossless_verdict, lossless_cutoff_hz FROM tracks").fetchall()
+        existing: dict[str, tuple[float, int, str | None, float | None, str]] = {}
+        for row in rows:
+            raw_key = row["file"]
+            norm_key = normalize_track_key(raw_key)
+            existing[norm_key] = (row["mtime"], row["size_bytes"], row["lossless_verdict"], row["lossless_cutoff_hz"], raw_key)
+
+        if not disk_files and len(existing) >= 5 and not allow_empty_wipe:
+            return {
+                "added": 0,
+                "updated": 0,
+                "removed": 0,
+                "total_tracks": len(existing),
+                "scanned_at": self._get_meta("scanned_at"),
+                "skipped": "empty_scan_guard",
+            }
+
+        db_set = set(existing.keys())
+        disk_set = set(disk_files.keys())
+        removed_files = db_set - disk_set
+        removed_verdict_map: dict[tuple[float, int], tuple[str | None, float | None]] = {}
+        for rel in removed_files:
+            old_mtime, old_size, old_verdict, old_cutoff, _raw = existing[rel]
+            if old_verdict:
+                removed_verdict_map[(round(old_mtime, 2), old_size)] = (old_verdict, old_cutoff)
+
+        # Read changed tags off the SD card BEFORE opening a SQLite write transaction
+        pending_upserts: list[dict[str, Any]] = []
+        for rel, (st, abs_path) in disk_files.items():
             ext = abs_path.suffix.lower()
             if not force_full and rel in existing:
-                old_mtime, old_size, old_verdict, old_cutoff = existing[rel]
-                if abs(old_mtime - st.st_mtime) < 1e-3 and old_size == st.st_size: continue
+                old_mtime, old_size, old_verdict, old_cutoff, raw_key = existing[rel]
+                if raw_key == rel and abs(old_mtime - st.st_mtime) < 1e-3 and old_size == st.st_size:
+                    continue
             try:
                 item = read_tags(abs_path)
-            except Exception as exc: item = {"error": str(exc)}
-            error = item.get("error", "")
+            except Exception as exc:
+                item = {"error": str(exc)}
+            error = str(item.get("error") or "")
             issues = detect_issues(item) if not error else []
             issues_json = json.dumps(issues, ensure_ascii=False)
             old_verdict = None
@@ -261,56 +345,73 @@ class LibraryIndex:
             if rel in existing:
                 old_verdict = existing[rel][2]
                 old_cutoff = existing[rel][3]
-            tracknumber = str(item.get("tracknumber", ""))
-            discnumber = str(item.get("discnumber", ""))
-            self._upsert_track_row(
-                file=rel,
-                mtime=st.st_mtime,
-                size_bytes=st.st_size,
-                ext=ext,
-                sample_rate=int(item.get("sample_rate", 0)),
-                bits_per_sample=int(item.get("bits_per_sample", 0)),
-                bitrate=int(item.get("bitrate", 0)),
-                duration=float(item.get("duration", 0)),
-                title=str(item.get("title", "")),
-                artist=str(item.get("artist", "")),
-                album=str(item.get("album", "")),
-                albumartist=str(item.get("albumartist", "")),
-                tracknumber=tracknumber,
-                discnumber=discnumber,
-                track_num_int=_parse_leading_int(tracknumber),
-                disc_num_int=_parse_leading_int(discnumber),
-                date=str(item.get("date", "")),
-                genre=str(item.get("genre", "")),
-                has_cover=int(item.get("has_cover", 0)),
-                issues_json=issues_json,
-                error=error,
-                lossless_verdict=old_verdict,
-                lossless_cutoff_hz=old_cutoff,
-            )
-            if rel in existing: updated += 1
-            else: added += 1
-        db_files = set(existing.keys())
-        disk_set = set(disk_files.keys())
-        to_remove = db_files - disk_set
-        if to_remove:
+            elif removed_verdict_map:
+                key = (round(st.st_mtime, 2), st.st_size)
+                if key in removed_verdict_map:
+                    old_verdict, old_cutoff = removed_verdict_map.pop(key)
+            tracknumber = str(item.get("tracknumber") or "")
+            discnumber = str(item.get("discnumber") or "")
+            pending_upserts.append({
+                "file": rel,
+                "mtime": st.st_mtime,
+                "size_bytes": st.st_size,
+                "ext": ext,
+                "sample_rate": int(item.get("sample_rate") or 0),
+                "bits_per_sample": int(item.get("bits_per_sample") or 0),
+                "bitrate": int(item.get("bitrate") or 0),
+                "duration": float(item.get("duration") or 0),
+                "title": str(item.get("title") or ""),
+                "artist": str(item.get("artist") or ""),
+                "album": str(item.get("album") or ""),
+                "albumartist": str(item.get("albumartist") or ""),
+                "tracknumber": tracknumber,
+                "discnumber": discnumber,
+                "track_num_int": _parse_leading_int(tracknumber),
+                "disc_num_int": _parse_leading_int(discnumber),
+                "date": str(item.get("date") or ""),
+                "genre": str(item.get("genre") or ""),
+                "has_cover": int(bool(item.get("has_cover"))),
+                "issues_json": issues_json,
+                "error": error,
+                "lossless_verdict": old_verdict,
+                "lossless_cutoff_hz": old_cutoff,
+            })
+            if rel in existing:
+                updated += 1
+            else:
+                added += 1
+
+        raw_keys_to_remove = [existing[rel][4] for rel in removed_files]
+        # Also remove any old NFD duplicate rows that were migrated to NFC
+        for rel in disk_files:
+            if rel in existing and existing[rel][4] != rel:
+                raw_keys_to_remove.append(existing[rel][4])
+
+        if pending_upserts or raw_keys_to_remove:
             with self._lock:
-                placeholders = ",".join("?" for _ in to_remove)
-                self._conn.execute(f"DELETE FROM tracks WHERE file IN ({placeholders})", list(to_remove),)
+                for row_data in pending_upserts:
+                    self._upsert_track_row(**row_data, commit=False)
+                if raw_keys_to_remove:
+                    chunk_size = 500
+                    for i in range(0, len(raw_keys_to_remove), chunk_size):
+                        chunk = raw_keys_to_remove[i:i + chunk_size]
+                        placeholders = ",".join("?" for _ in chunk)
+                        self._conn.execute(f"DELETE FROM tracks WHERE file IN ({placeholders})", chunk)
+                    removed = len(removed_files)
                 self._conn.commit()
-            removed = len(to_remove)
         scanned_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
         self._set_meta("scanned_at", scanned_at)
         with self._lock:
             row = self._conn.execute("SELECT COUNT(*) FROM tracks").fetchone()
             total = row[0]
-        return {"added": added, "updated": updated, "removed": removed, "total_tracks": total, "scanned_at": scanned_at,}
+        return {"added": added, "updated": updated, "removed": removed, "total_tracks": total, "scanned_at": scanned_at}
 
     def upsert_track(self, resolved: Path, lossless_info: dict[str, Any] | None = None,) -> dict[str, Any]:
         resolved = Path(resolved)
         try:
-            rel = str(resolved.relative_to(self.music_dir))
-        except ValueError: rel = resolved.name
+            rel = normalize_track_key(str(resolved.relative_to(self.music_dir)))
+        except ValueError:
+            rel = normalize_track_key(resolved.name)
         try:
             st = resolved.stat()
             mtime = st.st_mtime
@@ -321,12 +422,12 @@ class LibraryIndex:
         try:
             item = read_tags(resolved)
         except Exception as exc: item = {"error": str(exc)}
-        error = item.get("error", "")
+        error = str(item.get("error") or "")
         issues = detect_issues(item) if not error else []
         issues_json = json.dumps(issues, ensure_ascii=False)
         ext = resolved.suffix.lower()
-        tracknumber = str(item.get("tracknumber", ""))
-        discnumber = str(item.get("discnumber", ""))
+        tracknumber = str(item.get("tracknumber") or "")
+        discnumber = str(item.get("discnumber") or "")
         lossless_verdict = None
         lossless_cutoff_hz = None
         with self._lock: row = self._conn.execute("SELECT lossless_verdict, lossless_cutoff_hz FROM tracks WHERE file = ?", (rel,),).fetchone()
@@ -341,21 +442,21 @@ class LibraryIndex:
             mtime=mtime,
             size_bytes=size_bytes,
             ext=ext,
-            sample_rate=int(item.get("sample_rate", 0)),
-            bits_per_sample=int(item.get("bits_per_sample", 0)),
-            bitrate=int(item.get("bitrate", 0)),
-            duration=float(item.get("duration", 0)),
-            title=str(item.get("title", "")),
-            artist=str(item.get("artist", "")),
-            album=str(item.get("album", "")),
-            albumartist=str(item.get("albumartist", "")),
+            sample_rate=int(item.get("sample_rate") or 0),
+            bits_per_sample=int(item.get("bits_per_sample") or 0),
+            bitrate=int(item.get("bitrate") or 0),
+            duration=float(item.get("duration") or 0),
+            title=str(item.get("title") or ""),
+            artist=str(item.get("artist") or ""),
+            album=str(item.get("album") or ""),
+            albumartist=str(item.get("albumartist") or ""),
             tracknumber=tracknumber,
             discnumber=discnumber,
             track_num_int=_parse_leading_int(tracknumber),
             disc_num_int=_parse_leading_int(discnumber),
-            date=str(item.get("date", "")),
-            genre=str(item.get("genre", "")),
-            has_cover=int(item.get("has_cover", 0)),
+            date=str(item.get("date") or ""),
+            genre=str(item.get("genre") or ""),
+            has_cover=int(bool(item.get("has_cover"))),
             issues_json=issues_json,
             error=error,
             lossless_verdict=lossless_verdict,
@@ -372,6 +473,17 @@ class LibraryIndex:
             flagged = row[0]
         scanned_at = self._get_meta("scanned_at")
         return {"total_tracks": total, "flagged_tracks": flagged, "scanned_at": scanned_at, "has_data": total > 0,}
+
+    def has_stale_paths(self) -> bool:
+        if not is_music_volume_available(self.music_dir):
+            return False
+        with self._lock:
+            rows = self._conn.execute("SELECT file FROM tracks").fetchall()
+        for row in rows:
+            rel = str(row["file"] or "").strip()
+            if rel and probe_unicode_path(self.music_dir, rel) is None:
+                return True
+        return False
 
     def query_tracks(
         self,
@@ -401,8 +513,8 @@ class LibraryIndex:
             if e: ext_counts[e] = ext_counts.get(e, 0) + 1
             for iss in issues: issue_counts[iss] = issue_counts.get(iss, 0) + 1
         scanned_at = self._get_meta("scanned_at")
-        filtered = []
-        q_lower = q.lower() if q else ""
+        filtered: list[tuple[int, sqlite3.Row]] = []
+        full_q, q_tokens = _search_tokens(q)
         genre_lower = genre.strip().lower()
         year_prefix = year.strip()[:4]
         verdict_norm = verdict.strip().lower()
@@ -429,13 +541,17 @@ class LibraryIndex:
                 elif verdict_norm == "unchecked":
                     if rv or (row["ext"] or "").lower() not in lossless_exts: continue
                 elif rv != verdict_norm: continue
-            if q_lower:
-                searchable = " ".join([row["file"], row["title"], row["artist"], row["album"], row["albumartist"],]).lower()
-                if q_lower not in searchable: continue
-            filtered.append(row)
+            score = 0
+            if q_tokens:
+                score = _score_track_match(row, full_q, q_tokens)
+                if score <= 0: continue
+            filtered.append((score, row))
         filtered_total = len(filtered)
-        filtered.sort(key=lambda r: r["file"])
-        page = filtered[offset: offset + limit]
+        if q_tokens:
+            filtered.sort(key=lambda item: (-item[0], item[1]["file"]))
+        else:
+            filtered.sort(key=lambda item: item[1]["file"])
+        page = [row for _score, row in filtered[offset: offset + limit]]
         tracks = [self._row_to_track(r) for r in page]
         return {
             "total_tracks": total_tracks,
@@ -516,14 +632,33 @@ class LibraryIndex:
     def get_tracks_map(self, files: list[str]) -> dict[str, dict[str, Any]]:
         result: dict[str, dict[str, Any]] = {}
         if not files: return result
+        query_keys: list[str] = []
+        seen_keys: set[str] = set()
+        for f in files:
+            raw = str(f or "")
+            if not raw: continue
+            for cand in (raw, unicodedata.normalize("NFC", raw), unicodedata.normalize("NFD", raw)):
+                if cand and cand not in seen_keys:
+                    seen_keys.add(cand)
+                    query_keys.append(cand)
+        if not query_keys: return result
+        rows: list[sqlite3.Row] = []
+        chunk_size = 500
         with self._lock:
-            placeholders = ",".join("?" for _ in files)
-            rows = self._conn.execute(f"SELECT * FROM tracks WHERE file IN ({placeholders})", files,).fetchall()
+            for i in range(0, len(query_keys), chunk_size):
+                chunk = query_keys[i : i + chunk_size]
+                placeholders = ",".join("?" for _ in chunk)
+                rows.extend(self._conn.execute(f"SELECT * FROM tracks WHERE file IN ({placeholders})", chunk).fetchall())
         for row in rows:
             track = self._row_to_track(row)
-            result[row["file"]] = track
-            basename = Path(row["file"]).name
+            f_val = str(row["file"] or "")
+            result[f_val] = track
+            f_nfc = unicodedata.normalize("NFC", f_val)
+            result[f_nfc] = track
+            basename = Path(f_val).name
             if basename not in result: result[basename] = track
+            base_nfc = unicodedata.normalize("NFC", basename)
+            if base_nfc not in result: result[base_nfc] = track
         return result
 
     def list_albums(self, q: str = "", sort: str = "name") -> list[dict[str, Any]]:
@@ -532,7 +667,7 @@ class LibraryIndex:
         for row in rows:
             album = row["album"] or "未知专辑"
             albums.setdefault(album, []).append(row)
-        q_lower = q.lower() if q else ""
+        _full_q, q_tokens = _search_tokens(q)
         result: list[dict[str, Any]] = []
         for album_name, tracks in albums.items():
             artist_candidates = [t["albumartist"] for t in tracks if t["albumartist"]]
@@ -545,7 +680,9 @@ class LibraryIndex:
                     from collections import Counter
                     artist = Counter(artist_candidates2).most_common(1)[0][0]
                 else: artist = ""
-            if q_lower and q_lower not in album_name.lower() and q_lower not in artist.lower(): continue
+            if q_tokens:
+                hay = f"{_norm_search(album_name)} {_norm_search(artist)}"
+                if not all(tok in hay for tok in q_tokens): continue
             track_count = len(tracks)
             total_duration = sum(t["duration"] for t in tracks)
             max_sample_rate = max((t["sample_rate"] for t in tracks), default=0)
@@ -596,10 +733,12 @@ class LibraryIndex:
         for row in rows:
             artist = row["artist"] or "未知歌手"
             artists.setdefault(artist, []).append(row)
-        q_lower = q.lower() if q else ""
+        _full_q, q_tokens = _search_tokens(q)
         result: list[dict[str, Any]] = []
         for artist_name, tracks in artists.items():
-            if q_lower and q_lower not in artist_name.lower(): continue
+            if q_tokens:
+                norm_artist = _norm_search(artist_name)
+                if not all(tok in norm_artist for tok in q_tokens): continue
             track_count = len(tracks)
             album_set = set(t["album"] for t in tracks if t["album"])
             album_count = len(album_set)
@@ -715,13 +854,16 @@ class LibraryIndex:
         for sid, name, desc in self._smart_playlist_defs(): result.append({"id": sid, "name": name, "description": desc, "track_count": int(counts.get(sid, 0)),})
         return result
 
-    def update_lossless_verdict(self, rel_file: str, verdict: str, cutoff_hz: float | None,) -> None:
+    def update_lossless_verdict(self, rel_file: str, verdict: str, cutoff_hz: float | None,) -> int:
+        nfc_file = normalize_track_key(rel_file)
+        nfd_file = unicodedata.normalize("NFD", nfc_file)
         with self._lock:
-            self._conn.execute(
-                "UPDATE tracks SET lossless_verdict = ?, lossless_cutoff_hz = ?, updated_at = ? WHERE file = ?",
-                (str(verdict or ""), float(cutoff_hz) if cutoff_hz is not None else None, time.time(), rel_file),
+            cur = self._conn.execute(
+                "UPDATE tracks SET lossless_verdict = ?, lossless_cutoff_hz = ?, updated_at = ? WHERE file = ? OR file = ? OR file = ?",
+                (str(verdict or ""), float(cutoff_hz) if cutoff_hz is not None else None, time.time(), rel_file, nfc_file, nfd_file),
             )
             self._conn.commit()
+            return cur.rowcount
 
     def get_quality_summary(self) -> dict[str, Any]:
         lossless_exts = {".flac", ".wav", ".alac", ".ape"}
@@ -760,6 +902,9 @@ class LibraryIndex:
 
     def close(self) -> None:
         with self._lock:
+            try:
+                self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except Exception: pass
             try:
                 self._conn.close()
             except Exception: pass

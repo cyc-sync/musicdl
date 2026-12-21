@@ -13,6 +13,7 @@ from typing import Any
 
 import httpx
 
+from .storage_utils import atomic_write_json
 from .tags import AUDIO_EXTS, BACKUP_DIR, SKIP_DIRS, detect_image_mime, embed_cover, read_tags, write_tags
 
 COVER_CACHE_DIR = Path(__file__).resolve().parent.parent / "data" / "cover_cache"
@@ -139,7 +140,7 @@ def _dedupe_candidates(cands: list[dict[str, Any]], cap: int = 8) -> list[dict[s
         if len(out) >= cap: break
     return out
 
-def _fetch_for_track(item: dict[str, Any], client: httpx.Client) -> dict[str, Any]:
+def _fetch_for_track(item: dict[str, Any]) -> dict[str, Any]:
     artist, title = _derive_artist_title(item)
     album = (item.get("album") or "").strip()
     dur = float(item.get("duration") or 0.0)
@@ -147,20 +148,22 @@ def _fetch_for_track(item: dict[str, Any], client: httpx.Client) -> dict[str, An
     need_cover = not item.get("has_cover")
     cands: list[dict[str, Any]] = []
     base_q = f"{artist} {title}".strip()
-    if album:
-        cands.extend(search_netease(f"{base_q} {album}", limit=5, client=client))
-        if len(cands) < 2: cands.extend(search_netease(base_q, limit=5, client=client))
-    else: cands.extend(search_netease(base_q, limit=8, client=client))
-    has_good_ne = any(c.get("cover_url") and (dur <= 0 or abs(float(c.get("duration") or 0) - dur) <= 5.0) for c in cands)
-    local_alb_norm = _norm_album(album)
-    ne_matched_album = bool(
-        local_alb_norm
-        and any(c.get("cover_url") and (local_alb_norm in _norm_album(c.get("album", "")) or _norm_album(c.get("album", "")) in local_alb_norm) for c in cands if c.get("album"))
-    )
-    non_chinese = _is_primarily_non_chinese(base_q)
-    if (not has_good_ne) or (non_chinese and not ne_matched_album):
-        it_q = f"{base_q} {album}".strip() if (album and non_chinese) else base_q
-        cands.extend(search_itunes(it_q, limit=5, client=client))
+    # Each worker creates its own httpx.Client to avoid sharing across threads
+    with httpx.Client(timeout=10.0, follow_redirects=True) as client:
+        if album:
+            cands.extend(search_netease(f"{base_q} {album}", limit=5, client=client))
+            if len(cands) < 2: cands.extend(search_netease(base_q, limit=5, client=client))
+        else: cands.extend(search_netease(base_q, limit=8, client=client))
+        has_good_ne = any(c.get("cover_url") and (dur <= 0 or abs(float(c.get("duration") or 0) - dur) <= 5.0) for c in cands)
+        local_alb_norm = _norm_album(album)
+        ne_matched_album = bool(
+            local_alb_norm
+            and any(c.get("cover_url") and (local_alb_norm in _norm_album(c.get("album", "")) or _norm_album(c.get("album", "")) in local_alb_norm) for c in cands if c.get("album"))
+        )
+        non_chinese = _is_primarily_non_chinese(base_q)
+        if (not has_good_ne) or (non_chinese and not ne_matched_album):
+            it_q = f"{base_q} {album}".strip() if (album and non_chinese) else base_q
+            cands.extend(search_itunes(it_q, limit=5, client=client))
     cands = _dedupe_candidates(cands, cap=8)
     return {
         "file": item["file"],
@@ -193,29 +196,28 @@ def fetch_candidates_for_library(music_dir: str | Path, out_path: str | Path, ma
             if need_alb: missing_album_count += 1
             if need_cov: missing_cover_count += 1
     results_by_file: dict[str, dict[str, Any]] = {}
-    with httpx.Client(timeout=10.0, follow_redirects=True) as client:
-        with ThreadPoolExecutor(max_workers=max(1, max_workers)) as pool:
-            futs = {pool.submit(_fetch_for_track, item, client): item["file"] for item in targets}
-            for fut in as_completed(futs):
-                fname = futs[fut]
-                try:
-                    results_by_file[fname] = fut.result()
-                except Exception as e:
-                    orig = next((t for t in targets if t["file"] == fname), {})
-                    artist, title = _derive_artist_title(orig) if orig else ("", fname)
-                    results_by_file[fname] = {
-                        "file": fname,
-                        "ext": orig.get("ext", ""),
-                        "title": title,
-                        "artist": artist,
-                        "album": orig.get("album", ""),
-                        "duration": orig.get("duration", 0.0),
-                        "has_cover": bool(orig.get("has_cover")),
-                        "need_album": not bool(orig.get("album")),
-                        "need_cover": not bool(orig.get("has_cover")),
-                        "candidates": [],
-                        "fetch_error": str(e),
-                    }
+    with ThreadPoolExecutor(max_workers=max(1, max_workers)) as pool:
+        futs = {pool.submit(_fetch_for_track, item): item["file"] for item in targets}
+        for fut in as_completed(futs):
+            fname = futs[fut]
+            try:
+                results_by_file[fname] = fut.result()
+            except Exception as e:
+                orig = next((t for t in targets if t["file"] == fname), {})
+                artist, title = _derive_artist_title(orig) if orig else ("", fname)
+                results_by_file[fname] = {
+                    "file": fname,
+                    "ext": orig.get("ext", ""),
+                    "title": title,
+                    "artist": artist,
+                    "album": orig.get("album", ""),
+                    "duration": orig.get("duration", 0.0),
+                    "has_cover": bool(orig.get("has_cover")),
+                    "need_album": not bool(orig.get("album")),
+                    "need_cover": not bool(orig.get("has_cover")),
+                    "candidates": [],
+                    "fetch_error": str(e),
+                }
     items = [results_by_file[t["file"]] for t in targets]
     with_cands = sum(1 for it in items if it.get("candidates"))
     payload = {
@@ -233,6 +235,8 @@ def fetch_candidates_for_library(music_dir: str | Path, out_path: str | Path, ma
     out.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     return payload
 
+MAX_COVER_BYTES = 15 * 1024 * 1024
+
 def download_cover(url: str, client: httpx.Client) -> bytes:
     raw_url = (url or "").strip()
     if raw_url.startswith("http://"): raw_url = "https://" + raw_url[len("http://") :]
@@ -249,9 +253,16 @@ def download_cover(url: str, client: httpx.Client) -> bytes:
         if len(cached) >= 1024 and detect_image_mime(cached) is not None: return cached
 
     def _get(target_url: str) -> bytes:
-        resp = client.get(target_url, headers={"User-Agent": "Mozilla/5.0"}, timeout=15.0)
-        resp.raise_for_status()
-        return resp.content
+        chunks: list[bytes] = []
+        total = 0
+        with client.stream("GET", target_url, headers={"User-Agent": "Mozilla/5.0"}, timeout=15.0) as resp:
+            resp.raise_for_status()
+            for chunk in resp.iter_bytes():
+                total += len(chunk)
+                if total > MAX_COVER_BYTES:
+                    raise ValueError(f"Cover image exceeds max size ({MAX_COVER_BYTES} bytes)")
+                chunks.append(chunk)
+        return b"".join(chunks)
     data = _get(fetch_url)
     if (len(data) < 1024 or detect_image_mime(data) is None) and is_netease_resized: data = _get(raw_url)
     if len(data) < 1024 or detect_image_mime(data) is None: raise ValueError(f"Invalid cover image downloaded from {fetch_url} ({len(data)} bytes)")
@@ -274,6 +285,8 @@ def apply_enrich_plan(plan_path: str | Path, music_dir: str | Path, dry_run: boo
     skipped_items: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
     backup_records: list[dict[str, Any]] = []
+    # Phase 1: collect pending ops and backup records
+    pending_ops: list[dict[str, Any]] = []
     with httpx.Client(timeout=15.0, follow_redirects=True) as client:
         for entry in items:
             rel_file = entry.get("file")
@@ -313,21 +326,27 @@ def apply_enrich_plan(plan_path: str | Path, music_dir: str | Path, dry_run: boo
                 if do_album: updated_album += 1
                 if do_cover: embedded_cover += 1
                 continue
-            try:
-                if do_album:
-                    write_tags(target, {"album": new_album})
-                    updated_album += 1
-                if do_cover:
-                    img_bytes = download_cover(cover_url, client)
-                    embed_cover(target, img_bytes)
-                    embedded_cover += 1
-            except Exception as e: errors.append({"file": rel_file, "error": str(e)})
+            pending_ops.append({"rel_file": rel_file, "target": target, "do_album": do_album, "do_cover": do_cover, "new_album": new_album, "cover_url": cover_url})
+    # Flush backup JSON BEFORE modifying audio files
     backup_file = None
     if not dry_run and backup_records:
         BACKUP_DIR.mkdir(parents=True, exist_ok=True)
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
         backup_file = BACKUP_DIR / f"enrich_backup_{ts}.json"
-        backup_file.write_text(json.dumps(backup_records, ensure_ascii=False, indent=2), encoding="utf-8")
+        atomic_write_json(backup_file, backup_records)
+    # Phase 2: execute writes
+    if not dry_run:
+        with httpx.Client(timeout=15.0, follow_redirects=True) as client:
+            for op in pending_ops:
+                try:
+                    if op["do_album"]:
+                        write_tags(op["target"], {"album": op["new_album"]})
+                        updated_album += 1
+                    if op["do_cover"]:
+                        img_bytes = download_cover(op["cover_url"], client)
+                        embed_cover(op["target"], img_bytes)
+                        embedded_cover += 1
+                except Exception as e: errors.append({"file": op["rel_file"], "error": str(e)})
     return {
         "dry_run": dry_run,
         "min_confidence": conf_level,

@@ -17,6 +17,13 @@ from mutagen.mp3 import MP3
 from mutagen.mp4 import MP4, MP4Cover
 from mutagen.oggvorbis import OggVorbis
 
+try:
+    from mutagen.oggopus import OggOpus
+except ImportError:
+    OggOpus = None
+
+from .storage_utils import atomic_write_json, safe_save_mutagen
+
 AUDIO_EXTS = {".flac", ".m4a", ".mp3", ".ogg", ".opus", ".wav", ".dsf", ".ape", ".alac", ".aac"}
 SKIP_DIRS = {"检测报告", "_backup_replaced", ".Spotlight-V100", ".Trashes", "__MACOSX"}
 BACKUP_DIR = Path(__file__).resolve().parent.parent / "data" / "tag_backups"
@@ -90,7 +97,7 @@ def read_tags(path: Path) -> dict[str, Any]:
             info["date"] = _first_str(tags.get("date"))
             info["genre"] = _first_str(tags.get("genre"))
             info["has_cover"] = bool(audio.pictures)
-        elif isinstance(audio, OggVorbis):
+        elif isinstance(audio, OggVorbis) or (OggOpus is not None and isinstance(audio, OggOpus)):
             tags = audio.tags or {}
             info["title"] = _first_str(tags.get("title"))
             info["artist"] = _first_str(tags.get("artist"))
@@ -170,21 +177,25 @@ def detect_issues(item: dict[str, Any]) -> list[str]:
     return issues
 
 def scan_library(music_dir: str | Path, out_path: str | Path) -> dict[str, Any]:
+    import os
     root = Path(music_dir)
     if not root.exists(): raise FileNotFoundError(f"Music directory not found: {root}")
     tracks: list[dict[str, Any]] = []
     issue_counts: Counter[str] = Counter()
     ext_counts: Counter[str] = Counter()
-    for entry in sorted(root.iterdir(), key=lambda p: p.name.lower()):
-        if entry.name.startswith(".") or entry.name in SKIP_DIRS: continue
-        if not entry.is_file(): continue
-        if entry.suffix.lower() not in AUDIO_EXTS: continue
-        item = read_tags(entry)
-        issues = detect_issues(item)
-        item["issues"] = issues
-        tracks.append(item)
-        ext_counts[item["ext"]] += 1
-        for iss in issues: issue_counts[iss] += 1
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if not d.startswith(".") and d not in SKIP_DIRS)
+        for fname in sorted(filenames, key=str.lower):
+            if fname.startswith("."): continue
+            entry = Path(dirpath) / fname
+            if entry.suffix.lower() not in AUDIO_EXTS: continue
+            item = read_tags(entry)
+            item["file"] = entry.relative_to(root).as_posix()
+            issues = detect_issues(item)
+            item["issues"] = issues
+            tracks.append(item)
+            ext_counts[item["ext"]] += 1
+            for iss in issues: issue_counts[iss] += 1
     flagged_count = sum(1 for t in tracks if t["issues"])
     manifest = {
         "music_dir": str(root),
@@ -196,62 +207,58 @@ def scan_library(music_dir: str | Path, out_path: str | Path) -> dict[str, Any]:
         "tracks": tracks,
     }
     out = Path(out_path)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    atomic_write_json(out, manifest)
     return manifest
 
 def write_tags(path: Path, updates: dict[str, str]) -> None:
-    audio = MutagenFile(str(path), easy=False)
-    if audio is None: raise ValueError(f"Unsupported or unreadable audio file: {path}")
-    if isinstance(audio, (FLAC, OggVorbis)):
-        for k in ("title", "artist", "album", "albumartist", "tracknumber", "discnumber", "date", "genre"):
-            if k in updates:
-                val = str(updates[k]).strip()
-                if val: audio[k] = val
-                elif k in audio: del audio[k]
-        audio.save()
-        return
-    if isinstance(audio, MP4):
-        atom_map = {"title": "\xa9nam", "artist": "\xa9ART", "album": "\xa9alb", "albumartist": "aART", "date": "\xa9day", "genre": "\xa9gen",}
-        if audio.tags is None: audio.add_tags()
-        for k, atom in atom_map.items():
-            if k in updates:
-                val = str(updates[k]).strip()
-                if val: audio.tags[atom] = [val]
-                elif atom in audio.tags: del audio.tags[atom]
-        if "tracknumber" in updates:
-            val = str(updates["tracknumber"]).strip()
-            if val: audio.tags["trkn"] = [_parse_num_pair(val)]
-            elif "trkn" in audio.tags: del audio.tags["trkn"]
-        if "discnumber" in updates:
-            val = str(updates["discnumber"]).strip()
-            if val: audio.tags["disk"] = [_parse_num_pair(val)]
-            elif "disk" in audio.tags: del audio.tags["disk"]
-        audio.save()
-        return
-    if isinstance(audio, (MP3, DSF)):
-        if audio.tags is None: audio.add_tags()
-        tags = audio.tags
-    else:
+    audio_probe = MutagenFile(str(path), easy=False)
+    if audio_probe is None: raise ValueError(f"Unsupported or unreadable audio file: {path}")
+
+    def _mutate(audio: Any) -> None:
+        if isinstance(audio, (FLAC, OggVorbis)) or (OggOpus is not None and isinstance(audio, OggOpus)):
+            for k in ("title", "artist", "album", "albumartist", "tracknumber", "discnumber", "date", "genre"):
+                if k in updates:
+                    val = str(updates[k]).strip()
+                    if val: audio[k] = val
+                    elif k in audio: del audio[k]
+            return
+        if isinstance(audio, MP4):
+            atom_map = {"title": "\xa9nam", "artist": "\xa9ART", "album": "\xa9alb", "albumartist": "aART", "date": "\xa9day", "genre": "\xa9gen"}
+            if audio.tags is None: audio.add_tags()
+            for k, atom in atom_map.items():
+                if k in updates:
+                    val = str(updates[k]).strip()
+                    if val: audio.tags[atom] = [val]
+                    elif atom in audio.tags: del audio.tags[atom]
+            if "tracknumber" in updates:
+                val = str(updates["tracknumber"]).strip()
+                if val: audio.tags["trkn"] = [_parse_num_pair(val)]
+                elif "trkn" in audio.tags: del audio.tags["trkn"]
+            if "discnumber" in updates:
+                val = str(updates["discnumber"]).strip()
+                if val: audio.tags["disk"] = [_parse_num_pair(val)]
+                elif "disk" in audio.tags: del audio.tags["disk"]
+            return
         if getattr(audio, "tags", None) is None: audio.add_tags()
         tags = audio.tags
-    if not isinstance(tags, ID3): raise ValueError(f"Unsupported tag container {type(tags).__name__} for {path.name}")
-    frame_map = {
-        "title": ("TIT2", TIT2),
-        "artist": ("TPE1", TPE1),
-        "album": ("TALB", TALB),
-        "albumartist": ("TPE2", TPE2),
-        "tracknumber": ("TRCK", TRCK),
-        "discnumber": ("TPOS", TPOS),
-        "date": ("TDRC", TDRC),
-        "genre": ("TCON", TCON),
-    }
-    for k, (fid, cls) in frame_map.items():
-        if k in updates:
-            val = str(updates[k]).strip()
-            if val: tags.setall(fid, [cls(encoding=3, text=val)])
-            else: tags.delall(fid)
-    audio.save()
+        if not isinstance(tags, ID3): raise ValueError(f"Unsupported tag container {type(tags).__name__} for {path.name}")
+        frame_map = {
+            "title": ("TIT2", TIT2),
+            "artist": ("TPE1", TPE1),
+            "album": ("TALB", TALB),
+            "albumartist": ("TPE2", TPE2),
+            "tracknumber": ("TRCK", TRCK),
+            "discnumber": ("TPOS", TPOS),
+            "date": ("TDRC", TDRC),
+            "genre": ("TCON", TCON),
+        }
+        for k, (fid, cls) in frame_map.items():
+            if k in updates:
+                val = str(updates[k]).strip()
+                if val: tags.setall(fid, [cls(encoding=3, text=val)])
+                else: tags.delall(fid)
+
+    safe_save_mutagen(audio_probe, path, save_fn=_mutate)
 
 def detect_image_mime(data: bytes) -> str | None:
     if data.startswith(b"\xff\xd8\xff"): return "image/jpeg"
@@ -262,39 +269,39 @@ def embed_cover(path: Path, image_bytes: bytes) -> None:
     if not image_bytes or len(image_bytes) < 1024: raise ValueError(f"Cover image data too small ({len(image_bytes) if image_bytes else 0} bytes)")
     mime = detect_image_mime(image_bytes)
     if mime is None: raise ValueError("Unsupported or invalid cover image format (expected JPEG or PNG)")
-    audio = MutagenFile(str(path), easy=False)
-    if audio is None: raise ValueError(f"Unsupported or unreadable audio file: {path}")
-    if isinstance(audio, FLAC):
-        pic = Picture()
-        pic.type = 3
-        pic.mime = mime
-        pic.desc = "Cover"
-        pic.data = image_bytes
-        audio.clear_pictures()
-        audio.add_picture(pic)
-        audio.save()
-        return
-    if isinstance(audio, OggVorbis):
-        pic = Picture()
-        pic.type = 3
-        pic.mime = mime
-        pic.desc = "Cover"
-        pic.data = image_bytes
-        audio["metadata_block_picture"] = [base64.b64encode(pic.write()).decode("ascii")]
-        audio.save()
-        return
-    if isinstance(audio, MP4):
-        if audio.tags is None: audio.add_tags()
-        img_fmt = MP4Cover.FORMAT_PNG if mime == "image/png" else MP4Cover.FORMAT_JPEG
-        audio.tags["covr"] = [MP4Cover(image_bytes, imageformat=img_fmt)]
-        audio.save()
-        return
-    if getattr(audio, "tags", None) is None: audio.add_tags()
-    tags = audio.tags
-    if not isinstance(tags, ID3): raise ValueError(f"Unsupported tag container {type(tags).__name__} for {path.name}")
-    tags.delall("APIC")
-    tags.add(APIC(encoding=3, mime=mime, type=3, desc="Cover", data=image_bytes))
-    audio.save()
+    audio_probe = MutagenFile(str(path), easy=False)
+    if audio_probe is None: raise ValueError(f"Unsupported or unreadable audio file: {path}")
+
+    def _mutate(audio: Any) -> None:
+        if isinstance(audio, FLAC):
+            pic = Picture()
+            pic.type = 3
+            pic.mime = mime
+            pic.desc = "Cover"
+            pic.data = image_bytes
+            audio.clear_pictures()
+            audio.add_picture(pic)
+            return
+        if isinstance(audio, OggVorbis) or (OggOpus is not None and isinstance(audio, OggOpus)):
+            pic = Picture()
+            pic.type = 3
+            pic.mime = mime
+            pic.desc = "Cover"
+            pic.data = image_bytes
+            audio["metadata_block_picture"] = [base64.b64encode(pic.write()).decode("ascii")]
+            return
+        if isinstance(audio, MP4):
+            if audio.tags is None: audio.add_tags()
+            img_fmt = MP4Cover.FORMAT_PNG if mime == "image/png" else MP4Cover.FORMAT_JPEG
+            audio.tags["covr"] = [MP4Cover(image_bytes, imageformat=img_fmt)]
+            return
+        if getattr(audio, "tags", None) is None: audio.add_tags()
+        tags = audio.tags
+        if not isinstance(tags, ID3): raise ValueError(f"Unsupported tag container {type(tags).__name__} for {path.name}")
+        tags.delall("APIC")
+        tags.add(APIC(encoding=3, mime=mime, type=3, desc="Cover", data=image_bytes))
+
+    safe_save_mutagen(audio_probe, path, save_fn=_mutate)
 
 def apply_tag_plan(plan_path: str | Path, music_dir: str | Path, dry_run: bool = True,) -> dict[str, Any]:
     root = Path(music_dir)
@@ -304,6 +311,8 @@ def apply_tag_plan(plan_path: str | Path, music_dir: str | Path, dry_run: bool =
     backup_records: list[dict[str, Any]] = []
     applied: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
+    # Phase 1: collect pending ops and backup records
+    pending_ops: list[dict[str, Any]] = []
     for entry in items:
         rel_file = entry.get("file")
         updates = entry.get("updates") or {}
@@ -316,19 +325,22 @@ def apply_tag_plan(plan_path: str | Path, music_dir: str | Path, dry_run: bool =
         diff = {k: {"before": before.get(k, ""), "after": str(v).strip()} for k, v in updates.items() if str(before.get(k, "")).strip() != str(v).strip()}
         if not diff: continue
         backup_records.append({"file": rel_file, "before": before, "updates": updates})
-        if not dry_run:
-            try:
-                write_tags(target, {k: v["after"] for k, v in diff.items()})
-            except Exception as e:
-                errors.append({"file": rel_file, "error": str(e)})
-                continue
-        applied.append({"file": rel_file, "diff": diff})
+        pending_ops.append({"rel_file": rel_file, "target": target, "diff": diff})
+    # Flush backup JSON BEFORE modifying audio files
     backup_file = None
     if not dry_run and backup_records:
         BACKUP_DIR.mkdir(parents=True, exist_ok=True)
-        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
         backup_file = BACKUP_DIR / f"tags_backup_{ts}.json"
-        backup_file.write_text(json.dumps(backup_records, ensure_ascii=False, indent=2), encoding="utf-8")
+        atomic_write_json(backup_file, backup_records)
+    # Phase 2: execute writes
+    if not dry_run:
+        for op in pending_ops:
+            try:
+                write_tags(op["target"], {k: v["after"] for k, v in op["diff"].items()})
+                applied.append({"file": op["rel_file"], "diff": op["diff"]})
+            except Exception as e:
+                errors.append({"file": op["rel_file"], "error": str(e)})
     return {
         "dry_run": dry_run,
         "changed_count": len(applied),
@@ -344,6 +356,8 @@ def batch_update_tags(items: list[dict[str, Any]], music_dir: str | Path, backup
     backup_records: list[dict[str, Any]] = []
     changed_files: list[str] = []
     errors: list[dict[str, Any]] = []
+    # Phase 1: collect pending ops and backup records
+    pending_ops: list[dict[str, Any]] = []
     for entry in items:
         if not isinstance(entry, dict): continue
         rel_file = str(entry.get("file") or "").strip()
@@ -364,18 +378,21 @@ def batch_update_tags(items: list[dict[str, Any]], music_dir: str | Path, backup
         diff = {k: v for k, v in filtered.items() if str(before.get(k, "")).strip() != v}
         if not diff: continue
         backup_records.append({"file": rel_file, "before": {k: before.get(k, "") for k in diff}, "updates": diff,})
-        try:
-            write_tags(target, diff)
-            changed_files.append(rel_file)
-        except Exception as exc:
-            errors.append({"file": rel_file, "error": str(exc)})
-            backup_records.pop()
+        pending_ops.append({"rel_file": rel_file, "target": target, "diff": diff})
+    # Flush backup JSON BEFORE modifying audio files
     backup_file: Path | None = None
     if backup_records:
         bdir.mkdir(parents=True, exist_ok=True)
         ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
         backup_file = bdir / f"tags_backup_{ts}.json"
-        backup_file.write_text(json.dumps(backup_records, ensure_ascii=False, indent=2), encoding="utf-8",)
+        atomic_write_json(backup_file, backup_records)
+    # Phase 2: execute writes
+    for op in pending_ops:
+        try:
+            write_tags(op["target"], op["diff"])
+            changed_files.append(op["rel_file"])
+        except Exception as exc:
+            errors.append({"file": op["rel_file"], "error": str(exc)})
     return {
         "changed_count": len(changed_files),
         "error_count": len(errors),

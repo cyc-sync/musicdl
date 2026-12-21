@@ -162,7 +162,7 @@ class TestNetEaseLyricsId(unittest.TestCase):
 
 class TestLanHostAndWebUiFixes(unittest.TestCase):
     def test_default_host_and_local_ui_url(self) -> None:
-        self.assertEqual(DEFAULT_HOST, "0.0.0.0")
+        self.assertEqual(DEFAULT_HOST, "127.0.0.1")
         self.assertEqual(_local_ui_url("0.0.0.0", 18765), "http://127.0.0.1:18765/")
         self.assertEqual(_local_ui_url("::", 18765), "http://127.0.0.1:18765/")
         self.assertEqual(_local_ui_url("127.0.0.1", 18765), "http://127.0.0.1:18765/")

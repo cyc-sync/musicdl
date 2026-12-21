@@ -18,7 +18,18 @@ LOSSLESS_EXTS = frozenset({".flac", ".wav", ".alac", ".ape"})
 def _norm(s: str) -> str:
     return " ".join(s.lower().strip().split())
 
-def postprocess_track(path: Path | str, library: LibraryIndex | None = None, fetch_lyrics: bool = True, enrich_missing: bool = True, check_quality: bool = True,) -> dict[str, Any]:
+def postprocess_track(
+    path: Path | str,
+    library: LibraryIndex | None = None,
+    fetch_lyrics: bool = True,
+    enrich_missing: bool = True,
+    check_quality: bool = True,
+    cover_bytes: bytes | None = None,
+    force_cover: bool = False,
+    album_override: str | None = None,
+    albumartist_override: str | None = None,
+    date_override: str | None = None,
+) -> dict[str, Any]:
     path = Path(path)
     lossless: dict | None = None
     replaygain: dict[str, float] | None = None
@@ -40,29 +51,70 @@ def postprocess_track(path: Path | str, library: LibraryIndex | None = None, fet
     try:
         tags = read_tags(path)
     except Exception: tags = {}
-    missing_fields = [f for f in ("album", "date", "tracknumber") if not tags.get(f)]
+    override_updates: dict[str, str] = {}
+    if album_override and str(album_override).strip():
+        val = str(album_override).strip()
+        if tags.get("album") != val:
+            override_updates["album"] = val
+    if albumartist_override and str(albumartist_override).strip():
+        val = str(albumartist_override).strip()
+        if tags.get("albumartist") != val:
+            override_updates["albumartist"] = val
+    if date_override and str(date_override).strip():
+        val = str(date_override).strip()
+        if tags.get("date") != val:
+            override_updates["date"] = val
+    if override_updates:
+        try:
+            write_tags(path, override_updates)
+            tags.update(override_updates)
+            tags_updated = sorted(set(tags_updated) | set(override_updates.keys()))
+        except Exception:
+            pass
     need_cover = not bool(tags.get("has_cover"))
+    if cover_bytes and (force_cover or need_cover):
+        try:
+            embed_cover(path, cover_bytes)
+            cover_embedded = True
+            need_cover = False
+        except Exception:
+            pass
+    missing_fields = [f for f in ("album", "date", "tracknumber") if not tags.get(f)]
     if enrich_missing and (missing_fields or need_cover):
         try:
-            query = f"{tags.get('artist', '')} {tags.get('title') or path.stem}".strip()
+            album_tag = str(tags.get("album") or "").strip()
+            title_str = str(tags.get("title") or path.stem).strip()
+            artist_str = str(tags.get("artist") or "").strip()
+            query = " ".join(p for p in (artist_str, title_str, album_tag) if p).strip()
             with httpx.Client(timeout=8.0) as client:
                 candidates = search_netease(query, limit=5, client=client)
                 if not candidates: candidates = search_itunes(query, limit=5, client=client)
                 if candidates:
-                    title_norm = _norm(tags.get("title") or path.stem)
+                    title_norm = _norm(title_str)
+                    album_norm = _norm(album_tag) if album_tag else ""
                     cand = None
-                    for c in candidates:
-                        c_title = _norm(c.get("title", ""))
-                        if c_title == title_norm or title_norm in c_title or c_title in title_norm:
-                            cand = c
-                            break
+                    if album_norm:
+                        for c in candidates:
+                            c_title = _norm(c.get("title", ""))
+                            c_album = _norm(c.get("album", ""))
+                            title_ok = c_title == title_norm or title_norm in c_title or c_title in title_norm
+                            album_ok = c_album == album_norm or album_norm in c_album or c_album in album_norm
+                            if title_ok and album_ok:
+                                cand = c
+                                break
+                    if cand is None:
+                        for c in candidates:
+                            c_title = _norm(c.get("title", ""))
+                            if c_title == title_norm or title_norm in c_title or c_title in title_norm:
+                                cand = c
+                                break
                     if cand is None: cand = candidates[0]
                     updates: dict[str, str] = {}
                     for field in ("album", "date", "tracknumber", "discnumber", "artist"):
                         if not tags.get(field) and cand.get(field): updates[field] = cand[field]
                     if updates:
                         write_tags(path, updates)
-                        tags_updated = sorted(updates.keys())
+                        tags_updated = sorted(set(tags_updated) | set(updates.keys()))
                     if need_cover and cand.get("cover_url"):
                         img_bytes = download_cover(cand["cover_url"], client)
                         embed_cover(path, img_bytes)

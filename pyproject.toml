@@ -12,7 +12,13 @@ dependencies = [
     "numpy>=2.4.6",
     "sounddevice>=0.5",
     "pywebview>=6.2.1",
+    "av>=14.0",
+    "pyobjc-framework-Cocoa>=10.0; sys_platform == 'darwin'",
+    "pyobjc-framework-MediaPlayer>=10.0; sys_platform == 'darwin'",
 ]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
 
 [project.scripts]
 musicdl-tool = "musicdl_tool.cli:main"

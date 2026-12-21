@@ -145,7 +145,9 @@ class MacOSMediaController:
 
     def _get_artwork(self, current_file: str | None) -> Any:
         if not _MP_AVAILABLE or current_file is None: return None
-        if self._artwork_cache_file == current_file and self._artwork_cache_obj is not None: return self._artwork_cache_obj
+        with self._lock:
+            if self._artwork_cache_file == current_file:
+                return self._artwork_cache_obj
         try:
             from pathlib import Path
             from .player import extract_cover
@@ -154,27 +156,43 @@ class MacOSMediaController:
             if hasattr(self._player, "_resolve_file"): resolved, _rel = self._player._resolve_file(current_file)
             else: resolved = Path(current_file)
             cover = extract_cover(resolved)
-        except Exception: return None
-        if not cover: return None
+        except Exception:
+            with self._lock:
+                self._artwork_cache_file = current_file
+                self._artwork_cache_obj = None
+                self._artwork_cache_img = None
+            return None
+        if not cover:
+            with self._lock:
+                self._artwork_cache_file = current_file
+                self._artwork_cache_obj = None
+                self._artwork_cache_img = None
+            return None
         data = cover[0] if isinstance(cover, tuple) else cover
         if not data: return None
         try:
-            ns_data = NSData.dataWithBytes_length_(data, len(data))
-            ns_image = NSImage.alloc().initWithData_(ns_data)
-            if ns_image is None: return None
-            artwork = None
-            try:
-                artwork = MPMediaItemArtwork.alloc().initWithImage_(ns_image)
-            except Exception: artwork = None
-            if artwork is None: return None
-            self._artwork_cache_file = current_file
-            self._artwork_cache_obj = artwork
-            self._artwork_cache_img = ns_image
-            return artwork
+            import objc
+            with objc.autorelease_pool():
+                ns_data = NSData.dataWithBytes_length_(data, len(data))
+                ns_image = NSImage.alloc().initWithData_(ns_data)
+                if ns_image is None: return None
+                artwork = None
+                try:
+                    artwork = MPMediaItemArtwork.alloc().initWithImage_(ns_image)
+                except Exception: artwork = None
+                if artwork is None: return None
+                with self._lock:
+                    self._artwork_cache_file = current_file
+                    self._artwork_cache_obj = artwork
+                    self._artwork_cache_img = ns_image
+                return artwork
         except Exception: return None
 
     def on_player_event(self, event_type: str, state: dict[str, Any]) -> None:
-        if not self._enabled or self._shutdown: return
+        with self._lock:
+            if not self._enabled or self._shutdown: return
+            cache_file = self._artwork_cache_file
+            cache_obj = self._artwork_cache_obj
         try:
             status = state.get("status")
             current_file = state.get("current_file")
@@ -199,7 +217,10 @@ class MacOSMediaController:
             playback_rate = 1.0 if status == "playing" else 0.0
             info.setObject_forKey_(NSNumber.numberWithDouble_(playback_rate), MPNowPlayingInfoPropertyPlaybackRate,)
             info.setObject_forKey_(NSNumber.numberWithDouble_(1.0), MPNowPlayingInfoPropertyDefaultPlaybackRate,)
-            artwork = self._get_artwork(current_file)
+            if cache_file == current_file and cache_obj is not None:
+                artwork = cache_obj
+            else:
+                artwork = self._get_artwork(current_file)
             if artwork is not None: info.setObject_forKey_(artwork, MPMediaItemPropertyArtwork)
             center.setNowPlayingInfo_(info)
             if status == "playing": center.setPlaybackState_(MPNowPlayingPlaybackStatePlaying)
@@ -207,22 +228,23 @@ class MacOSMediaController:
         except Exception: pass
 
     def shutdown(self) -> None:
-        self._shutdown = True
-        for cmd, selector in self._registered_cmds:
-            try:
-                cmd.removeTarget_action_(self._target, selector)
-            except Exception:
+        with self._lock:
+            self._shutdown = True
+            for cmd, selector in self._registered_cmds:
                 try:
-                    cmd.removeTarget_(self._target)
-                except Exception: pass
-        self._registered_cmds.clear()
-        self._target = None
+                    cmd.removeTarget_action_(self._target, selector)
+                except Exception:
+                    try:
+                        cmd.removeTarget_(self._target)
+                    except Exception: pass
+            self._registered_cmds.clear()
+            self._target = None
+            self._artwork_cache_file = None
+            self._artwork_cache_obj = None
+            self._artwork_cache_img = None
         if _MP_AVAILABLE:
             try:
                 center = MPNowPlayingInfoCenter.defaultCenter()
                 center.setNowPlayingInfo_(None)
                 center.setPlaybackState_(MPNowPlayingPlaybackStateStopped)
             except Exception: pass
-        self._artwork_cache_file = None
-        self._artwork_cache_obj = None
-        self._artwork_cache_img = None

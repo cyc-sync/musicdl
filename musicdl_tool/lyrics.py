@@ -152,7 +152,7 @@ def set_lrc_offset(audio_path: Path | str, offset_ms: int) -> bool:
 def _decode_qq_lyric(raw: str) -> str:
     if not raw: return ""
     s = str(raw).strip()
-    if "[0" in s: return s
+    if re.search(r"\[\d{1,2}:\d{2}", s): return s
     try:
         import base64
         decoded = base64.b64decode(s).decode("utf-8", errors="ignore").strip()
@@ -215,12 +215,12 @@ def get_lyrics(path: Path | str, fetch_online: bool = True, force: bool = False,
             text, src = local
             if text: return {"lyrics": text, "translated": None, "source": src, "offset_ms": parse_lrc_offset(text),}
     if not fetch_online: return empty
-    cache_key = str(path.resolve())
-    if not force and _is_cached_miss(cache_key): return empty
     tags = read_tags(path)
     title = tags.get("title") or path.stem
     artist = tags.get("artist") or ""
     album = tags.get("album") or ""
+    cache_key = f"{path.resolve()}|{title}|{artist}"
+    if not force and _is_cached_miss(cache_key): return empty
     title = re.sub(r"\s*\((Official|Official\s*(Video|Audio)|Lyric\s*Video|MV|Audio)\)\s*$", "", title, flags=re.IGNORECASE)
     title = re.sub(r"\s*\[(Official|Official\s*(Video|Audio)|Lyric\s*Video|MV|Audio)\]\s*$", "", title, flags=re.IGNORECASE)
     title = title.strip()
