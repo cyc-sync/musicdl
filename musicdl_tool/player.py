@@ -1089,7 +1089,8 @@ class AudioPlayer:
             vol_unity = (not cfg.get("muted")) and (abs(float(cfg.get("volume", 1.0)) - 1.0) <= 1e-6)
             bit_perfect = ((not cfg.get("resample_enabled")) and (actual_rate == src_rate) and (not is_dsf) and (not dsp_active) and (bool(exclusive_dev) or vol_unity))
             resampler = HighQualityResampler(format="flt", layout="stereo", rate=actual_rate)
-            seek_target = max(0.0, float(start_sec))
+            orig_seek_sec = max(0.0, float(start_sec))
+            seek_target = orig_seek_sec
             use_skip = False
             if seek_target > 0:
                 if not is_dsf:
@@ -1168,13 +1169,17 @@ class AudioPlayer:
                     container = av.open(str(resolved))
                     audio_stream = next((s for s in container.streams if s.type == "audio"), None)
                     if audio_stream is None: raise RuntimeError("no audio stream")
-                    if use_skip and seek_target > 0:
-                        pass
-                    else:
-                        try:
-                            container.seek(int(seek_target * av.time_base))
-                        except Exception:
-                            use_skip = True
+                    retry_seek = orig_seek_sec
+                    if retry_seek > 0:
+                        if use_skip:
+                            seek_target = retry_seek
+                        else:
+                            try:
+                                container.seek(int(retry_seek * av.time_base))
+                                seek_target = 0.0
+                            except Exception:
+                                seek_target = retry_seek
+                                use_skip = True
                     decoder_iter = _iter_decoded_frames(container, audio_stream)
                     prebuffered = 0
                     decoded_samples_fallback = 0
@@ -1767,22 +1772,43 @@ class AudioPlayer:
             return self._snapshot_locked()
 
     def remove_from_queue(self, index: int) -> dict[str, Any]:
+        next_to_play: str | None = None
+        need_stop_stream = False
         with self._lock:
             if not (0 <= index < len(self._queue)): raise ValueError(f"队列索引越界: {index}")
-            removed = self._queue.pop(index)
+            self._queue.pop(index)
             was_playing = (index == self._queue_index)
+            prev_status = self._status
             if index < self._queue_index: self._queue_index -= 1
             elif index == self._queue_index: self._queue_index = -1 if not self._queue else min(self._queue_index, len(self._queue) - 1)
             self._pending_shuffle_next = None
             self._shuffle_history.clear()
-            if was_playing and not self._queue:
-                self._current_file = None
-                self._cancel_active_locked()
-                self._status = "stopped"
-                self._last_position = 0.0
-                self._played_frames = 0
+            if was_playing:
+                if self._queue and prev_status == "playing":
+                    next_to_play = self._queue[self._queue_index]
+                else:
+                    self._current_file = None
+                    self._cancel_active_locked()
+                    self._status = "stopped"
+                    self._last_position = 0.0
+                    self._played_frames = 0
+                    need_stop_stream = True
             snap = self._snapshot_locked()
-        if was_playing and not self._queue:
+        if next_to_play is not None:
+            try:
+                resolved, norm_rel = self._resolve_file(next_to_play)
+                self._start_generation(resolved, norm_rel, start_sec=0.0, auto_play=True)
+                return self.get_state()
+            except Exception:
+                with self._lock:
+                    self._current_file = None
+                    self._cancel_active_locked()
+                    self._status = "stopped"
+                    self._last_position = 0.0
+                    self._played_frames = 0
+                    snap = self._snapshot_locked()
+                need_stop_stream = True
+        if need_stop_stream:
             self._close_output_stream()
             self._emit_event("state_changed", snap)
         return snap

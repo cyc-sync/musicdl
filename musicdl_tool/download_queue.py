@@ -10,6 +10,8 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable
 
+from .storage_utils import is_music_volume_available
+
 DEFAULT_DB_PATH = Path(__file__).resolve().parent.parent / "data" / "download_queue.db"
 TERMINAL_STAGES = frozenset({"done", "error", "cancelled"})
 ACTIVE_STAGES = frozenset({"queued", "connecting", "downloading", "postprocessing"})
@@ -52,7 +54,7 @@ class DownloadQueueManager:
     def _is_unmounted_volume_path(path: Path) -> bool:
         parts = path.parts
         if len(parts) >= 3 and parts[0] == "/" and parts[1] == "Volumes":
-            return not Path("/", "Volumes", parts[2]).exists()
+            return not is_music_volume_available(Path("/Volumes") / parts[2])
         return False
 
     def default_singles_dir(self) -> Path:
@@ -105,6 +107,7 @@ class DownloadQueueManager:
         self._lock = threading.Lock()
         self._live_jobs: dict[str, dict[str, Any]] = {}
         self._cancel_events: dict[str, threading.Event] = {}
+        self._running_jobs: set[str] = set()
         self._last_db_flush: dict[str, float] = {}
         self._shutdown_flag = False
         self._conn_closed = False
@@ -320,7 +323,8 @@ class DownloadQueueManager:
             row = self._conn.execute("SELECT * FROM download_jobs WHERE job_id=?", (job_id,)).fetchone()
             if row is None: return None
             stage = row["stage"]
-            if stage in ACTIVE_STAGES: raise ValueError(f"Job {job_id} is currently active and cannot be retried.")
+            if stage in ACTIVE_STAGES or job_id in self._running_jobs:
+                raise ValueError(f"Job {job_id} is currently active and cannot be retried.")
             if stage == "done": raise ValueError(f"Job {job_id} is already done and cannot be retried.")
             now = time.time()
             self._conn.execute(
@@ -374,6 +378,7 @@ class DownloadQueueManager:
             row = self._conn.execute("SELECT * FROM download_jobs WHERE job_id=?", (job_id,)).fetchone()
             if row is None: return
             if row["stage"] != "queued": return
+            self._running_jobs.add(job_id)
             cancel_event = threading.Event()
             self._cancel_events[job_id] = cancel_event
             now = time.time()
@@ -478,6 +483,7 @@ class DownloadQueueManager:
                     self._update_job_locked(job_id, force_db=True, stage="error", error=str(exc))
         finally:
             with self._lock:
+                self._running_jobs.discard(job_id)
                 # Only cleanup if the cancel_event matches (so retry isn't clobbered)
                 if self._cancel_events.get(job_id) is cancel_event:
                     self._cancel_events.pop(job_id, None)

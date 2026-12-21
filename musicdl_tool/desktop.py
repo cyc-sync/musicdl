@@ -10,6 +10,7 @@ from typing import Callable
 from .client import PROJECT_ROOT
 from .fake_lossless import DEFAULT_MUSIC_DIR
 from .menubar import MacOSMenuBarController
+from .storage_utils import is_music_volume_available
 from .web import DEFAULT_HOST, DEFAULT_PORT, _WebAppState, _load_ui_state, _local_ui_url, _make_handler, _MusicDLHTTPServer
 
 def _show_existing_window(url: str) -> None:
@@ -92,11 +93,11 @@ def _ensure_music_dir_available(music_dir: Path) -> bool:
     """Prompt the user on macOS if an external /Volumes music directory is not mounted."""
     parts = music_dir.parts
     is_external = len(parts) >= 3 and parts[0] == "/" and parts[1] == "Volumes"
-    if not is_external or music_dir.exists():
+    if not is_external or is_music_volume_available(music_dir):
         return True
     vol_name = parts[2]
     safe_dir = str(music_dir).replace('"', '\\"')
-    while not music_dir.exists():
+    while not is_music_volume_available(music_dir):
         script = (
             f'display dialog "未检测到外置曲库目录：\\n{safe_dir}\\n\\n'
             f'请先插入「{vol_name}」后点击重试。" '

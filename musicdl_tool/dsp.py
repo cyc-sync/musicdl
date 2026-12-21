@@ -9,6 +9,8 @@ import av
 import numpy as np
 from mutagen import File as MutagenFile
 
+from .storage_utils import safe_save_mutagen
+
 EQ_BANDS: tuple[int, ...] = (31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000)
 
 EQ_PRESETS: dict[str, list[float]] = {
@@ -141,9 +143,50 @@ def compute_replaygain_ebur128(path: Path | str) -> dict[str, float] | None:
     block_powers: list[float] = []
     peak = 0.0
     carry_energy: np.ndarray | None = None  # shape (n_samples,)
-    carry_stage1_state = np.zeros(2, dtype=np.float64)
-    carry_stage2_state = np.zeros(2, dtype=np.float64)
+    carry_s1_l = np.zeros(2, dtype=np.float64)
+    carry_s1_r = np.zeros(2, dtype=np.float64)
+    carry_s2_l = np.zeros(2, dtype=np.float64)
+    carry_s2_r = np.zeros(2, dtype=np.float64)
     total_frames = 0
+
+    def _process_resampled(out: Any) -> None:
+        nonlocal peak, carry_energy, carry_s1_l, carry_s1_r, carry_s2_l, carry_s2_r, total_frames
+        arr = out.to_ndarray()
+        if arr.size == 0:
+            return
+        # arr is (2, N) planar; transpose to (N, 2)
+        if arr.ndim == 2 and arr.shape[0] == 2:
+            arr = arr.T
+        elif arr.ndim == 1:
+            # packed interleaved (2*N,) -> reshape(-1, 2)
+            arr = arr.reshape(-1, 2)
+        local_peak = float(np.max(np.abs(arr)))
+        if local_peak > peak: peak = local_peak
+        # Apply K-weighting Stage 1 (high shelf) with independent per-channel states
+        left_k, carry_s1_l = biquad_df2t(arr[:, 0], stage1_b, stage1_a, carry_s1_l)
+        right_k, carry_s1_r = biquad_df2t(arr[:, 1], stage1_b, stage1_a, carry_s1_r)
+        # Apply K-weighting Stage 2 (RLB high-pass) with independent per-channel states
+        left_f, carry_s2_l = biquad_df2t(left_k, stage2_b, stage2_a, carry_s2_l)
+        right_f, carry_s2_r = biquad_df2t(right_k, stage2_b, stage2_a, carry_s2_r)
+        # Sum channel energies (NOT mean!)
+        energy = left_f ** 2 + right_f ** 2
+        total_frames += len(energy)
+        if carry_energy is not None:
+            energy = np.concatenate((carry_energy, energy))
+        if energy.size >= block_samples:
+            n_blocks = energy.size // block_samples
+            usable = energy[: n_blocks * block_samples].reshape(n_blocks, block_samples)
+            block_means = np.mean(usable, axis=1)
+            for m in block_means:
+                ms = float(m)
+                if ms > 0.0:
+                    lufs = -0.691 + 10.0 * math.log10(ms)
+                    if lufs > -70.0:
+                        block_powers.append(ms)
+            carry_energy = energy[n_blocks * block_samples :]
+        else:
+            carry_energy = energy
+
     try:
         container = av.open(str(path))
     except Exception: return None
@@ -154,62 +197,14 @@ def compute_replaygain_ebur128(path: Path | str) -> dict[str, float] | None:
         resampler = av.AudioResampler(format="fltp", layout="stereo", rate=target_sr)
         for frame in container.decode(stream):
             for out in resampler.resample(frame):
-                arr = out.to_ndarray()
-                if arr.size == 0:
-                    continue
-                # arr is (2, N) planar; transpose to (N, 2)
-                if arr.ndim == 2 and arr.shape[0] == 2:
-                    arr = arr.T
-                elif arr.ndim == 1:
-                    # packed interleaved (2*N,) -> reshape(-1, 2)
-                    arr = arr.reshape(-1, 2)
-                local_peak = float(np.max(np.abs(arr)))
-                if local_peak > peak: peak = local_peak
-                # Apply K-weighting Stage 1 (high shelf) to each channel
-                left_k, carry_stage1_state = biquad_df2t(arr[:, 0], stage1_b, stage1_a, carry_stage1_state)
-                right_k, carry_stage1_state = biquad_df2t(arr[:, 1], stage1_b, stage1_a, carry_stage1_state)
-                # Apply K-weighting Stage 2 (RLB high-pass) to each channel
-                left_f, carry_stage2_state = biquad_df2t(left_k, stage2_b, stage2_a, carry_stage2_state)
-                right_f, carry_stage2_state = biquad_df2t(right_k, stage2_b, stage2_a, carry_stage2_state)
-                # Sum channel energies (NOT mean!)
-                energy = left_f ** 2 + right_f ** 2
-                total_frames += len(energy)
-                if carry_energy is not None:
-                    energy = np.concatenate((carry_energy, energy))
-                if energy.size >= block_samples:
-                    n_blocks = energy.size // block_samples
-                    usable = energy[: n_blocks * block_samples].reshape(n_blocks, block_samples)
-                    block_means = np.mean(usable, axis=1)
-                    for m in block_means:
-                        ms = float(m)
-                        if ms > 0.0:
-                            lufs = -0.691 + 10.0 * math.log10(ms)
-                            if lufs > -70.0:
-                                block_powers.append(ms)
-                    carry_energy = energy[n_blocks * block_samples :]
-                else:
-                    carry_energy = energy
-        # Flush remaining
+                _process_resampled(out)
+        # Flush remaining samples with preserved filter state and extract trailing blocks
         for out in resampler.resample(None):
-            arr = out.to_ndarray()
-            if arr.size == 0:
-                continue
-            if arr.ndim == 2 and arr.shape[0] == 2:
-                arr = arr.T
-            elif arr.ndim == 1:
-                arr = arr.reshape(-1, 2)
-            local_peak = float(np.max(np.abs(arr)))
-            if local_peak > peak: peak = local_peak
-            left_k, _ = biquad_df2t(arr[:, 0], stage1_b, stage1_a, np.zeros(2))
-            right_k, _ = biquad_df2t(arr[:, 1], stage1_b, stage1_a, np.zeros(2))
-            left_f, _ = biquad_df2t(left_k, stage2_b, stage2_a, np.zeros(2))
-            right_f, _ = biquad_df2t(right_k, stage2_b, stage2_a, np.zeros(2))
-            energy = left_f ** 2 + right_f ** 2
-            total_frames += len(energy)
-            if carry_energy is not None:
-                carry_energy = np.concatenate((carry_energy, energy))
-            else:
-                carry_energy = energy
+            _process_resampled(out)
+        if not block_powers and carry_energy is not None and carry_energy.size > 0:
+            ms = float(np.mean(carry_energy))
+            if ms > 0.0 and (-0.691 + 10.0 * math.log10(ms)) > -70.0:
+                block_powers.append(ms)
     finally: container.close()
     if total_frames == 0 or not block_powers: return None
     # Absolute gate: > -70.0 LUFS
@@ -225,10 +220,8 @@ def compute_replaygain_ebur128(path: Path | str) -> dict[str, float] | None:
     return {"track_gain_db": round(track_gain_db, 2), "track_peak": round(float(peak), 6), "integrated_lufs": round(integrated_lufs, 2),}
 
 def write_replaygain_tags(path: Path | str, track_gain_db: float, track_peak: float, album_gain_db: float | None = None, album_peak: float | None = None,) -> bool:
-    try:
-        audio = MutagenFile(str(path))
-    except Exception: return False
-    if audio is None: return False
+    target = Path(path)
+    if not target.is_file(): return False
     gain_str = f"{float(track_gain_db):+.2f} dB"
     peak_str = f"{float(track_peak):.6f}"
     a_gain_str = f"{float(album_gain_db):+.2f} dB" if album_gain_db is not None else None
@@ -236,37 +229,38 @@ def write_replaygain_tags(path: Path | str, track_gain_db: float, track_peak: fl
     try:
         from mutagen.id3 import ID3, TXXX
         from mutagen.mp4 import MP4, MP4FreeForm
-        if isinstance(audio, MP4):
-            if audio.tags is None: audio.add_tags()
-            audio.tags["----:com.apple.iTunes:replaygain_track_gain"] = [MP4FreeForm(gain_str.encode("utf-8"))]
-            audio.tags["----:com.apple.iTunes:replaygain_track_peak"] = [MP4FreeForm(peak_str.encode("utf-8"))]
-            if a_gain_str is not None: audio.tags["----:com.apple.iTunes:replaygain_album_gain"] = [MP4FreeForm(a_gain_str.encode("utf-8"))]
-            if a_peak_str is not None: audio.tags["----:com.apple.iTunes:replaygain_album_peak"] = [MP4FreeForm(a_peak_str.encode("utf-8"))]
-            audio.save()
-            return True
-        tags = getattr(audio, "tags", None)
-        if isinstance(tags, ID3) or hasattr(audio, "ID3"):
-            if tags is None:
-                audio.add_tags()
-                tags = audio.tags
-            tags.delall("TXXX:replaygain_track_gain")
-            tags.delall("TXXX:replaygain_track_peak")
-            tags.add(TXXX(encoding=3, desc="replaygain_track_gain", text=[gain_str]))
-            tags.add(TXXX(encoding=3, desc="replaygain_track_peak", text=[peak_str]))
-            if a_gain_str is not None:
-                tags.delall("TXXX:replaygain_album_gain")
-                tags.add(TXXX(encoding=3, desc="replaygain_album_gain", text=[a_gain_str]))
-            if a_peak_str is not None:
-                tags.delall("TXXX:replaygain_album_peak")
-                tags.add(TXXX(encoding=3, desc="replaygain_album_peak", text=[a_peak_str]))
-            audio.save()
-            return True
-        if tags is None and hasattr(audio, "add_tags"): audio.add_tags()
-        audio["REPLAYGAIN_TRACK_GAIN"] = gain_str
-        audio["REPLAYGAIN_TRACK_PEAK"] = peak_str
-        if a_gain_str is not None: audio["REPLAYGAIN_ALBUM_GAIN"] = a_gain_str
-        if a_peak_str is not None: audio["REPLAYGAIN_ALBUM_PEAK"] = a_peak_str
-        audio.save()
+
+        def _apply(audio: Any) -> None:
+            if isinstance(audio, MP4):
+                if audio.tags is None: audio.add_tags()
+                audio.tags["----:com.apple.iTunes:replaygain_track_gain"] = [MP4FreeForm(gain_str.encode("utf-8"))]
+                audio.tags["----:com.apple.iTunes:replaygain_track_peak"] = [MP4FreeForm(peak_str.encode("utf-8"))]
+                if a_gain_str is not None: audio.tags["----:com.apple.iTunes:replaygain_album_gain"] = [MP4FreeForm(a_gain_str.encode("utf-8"))]
+                if a_peak_str is not None: audio.tags["----:com.apple.iTunes:replaygain_album_peak"] = [MP4FreeForm(a_peak_str.encode("utf-8"))]
+                return
+            tags = getattr(audio, "tags", None)
+            if isinstance(tags, ID3) or hasattr(audio, "ID3"):
+                if tags is None:
+                    audio.add_tags()
+                    tags = audio.tags
+                tags.delall("TXXX:replaygain_track_gain")
+                tags.delall("TXXX:replaygain_track_peak")
+                tags.add(TXXX(encoding=3, desc="replaygain_track_gain", text=[gain_str]))
+                tags.add(TXXX(encoding=3, desc="replaygain_track_peak", text=[peak_str]))
+                if a_gain_str is not None:
+                    tags.delall("TXXX:replaygain_album_gain")
+                    tags.add(TXXX(encoding=3, desc="replaygain_album_gain", text=[a_gain_str]))
+                if a_peak_str is not None:
+                    tags.delall("TXXX:replaygain_album_peak")
+                    tags.add(TXXX(encoding=3, desc="replaygain_album_peak", text=[a_peak_str]))
+                return
+            if tags is None and hasattr(audio, "add_tags"): audio.add_tags()
+            audio["REPLAYGAIN_TRACK_GAIN"] = gain_str
+            audio["REPLAYGAIN_TRACK_PEAK"] = peak_str
+            if a_gain_str is not None: audio["REPLAYGAIN_ALBUM_GAIN"] = a_gain_str
+            if a_peak_str is not None: audio["REPLAYGAIN_ALBUM_PEAK"] = a_peak_str
+
+        safe_save_mutagen(None, target, save_fn=_apply)
         return True
     except Exception: return False
 

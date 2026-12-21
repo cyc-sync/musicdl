@@ -50,20 +50,41 @@ def _find_best_with_engine(
     expected_duration: float | None = None,
     sources: list[str] | None = None,
     base_url: str | None = None,
+    max_inspect: int = 12,
+    allow_preview: bool = False,
 ) -> dict[str, Any]:
     if engine == "go":
-        return MusicDLClient(base_url=base_url).find_best(query=query, title=title, artist=artist, expected_duration=expected_duration, sources=sources)
+        return MusicDLClient(base_url=base_url).find_best(
+            query=query, title=title, artist=artist, expected_duration=expected_duration,
+            sources=sources, max_inspect=max_inspect, allow_preview=allow_preview,
+        )
     if engine == "pymusicdl":
-        if sources: return PyMusicDLClient().find_best(query=query, title=title, artist=artist, expected_duration=expected_duration, sources=sources)
-        res = PyMusicDLClient().find_best(query=query, title=title, artist=artist, expected_duration=expected_duration, sources=FAST_LOSSLESS_SOURCES,)
+        if sources:
+            return PyMusicDLClient().find_best(
+                query=query, title=title, artist=artist, expected_duration=expected_duration,
+                sources=sources, allow_preview=allow_preview,
+            )
+        res = PyMusicDLClient().find_best(
+            query=query, title=title, artist=artist, expected_duration=expected_duration,
+            sources=FAST_LOSSLESS_SOURCES, allow_preview=allow_preview,
+        )
         if res.get("best") and res["best"].get("quality_tier", 0) >= 3: return res
-        res_fb = PyMusicDLClient().find_best(query=query, title=title, artist=artist, expected_duration=expected_duration, sources=FALLBACK_SOURCES,)
+        res_fb = PyMusicDLClient().find_best(
+            query=query, title=title, artist=artist, expected_duration=expected_duration,
+            sources=FALLBACK_SOURCES, allow_preview=allow_preview,
+        )
         b1, b2 = res.get("best"), res_fb.get("best")
         if b2 and (not b1 or b2.get("quality_tier", -1) > b1.get("quality_tier", -1)): return res_fb
         return res
-    res_py = PyMusicDLClient().find_best(query=query, title=title, artist=artist, expected_duration=expected_duration, sources=sources)
+    res_py = PyMusicDLClient().find_best(
+        query=query, title=title, artist=artist, expected_duration=expected_duration,
+        sources=sources, allow_preview=allow_preview,
+    )
     if res_py.get("best") and res_py["best"].get("quality_tier", 0) >= 3: return res_py
-    res_go = MusicDLClient(base_url=base_url).find_best(query=query, title=title, artist=artist, expected_duration=expected_duration, sources=sources)
+    res_go = MusicDLClient(base_url=base_url).find_best(
+        query=query, title=title, artist=artist, expected_duration=expected_duration,
+        sources=sources, max_inspect=max_inspect, allow_preview=allow_preview,
+    )
     b_py, b_go = res_py.get("best"), res_go.get("best")
     if b_go and (not b_py or b_go.get("quality_tier", -1) > b_py.get("quality_tier", -1)): return res_go
     return res_py

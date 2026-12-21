@@ -61,6 +61,8 @@ def cmd_best(args: argparse.Namespace) -> int:
         expected_duration=args.duration,
         sources=_parse_sources(args.sources),
         base_url=args.base_url,
+        max_inspect=args.max_inspect,
+        allow_preview=args.allow_preview,
     )
     if args.json:
         print(json.dumps(res, ensure_ascii=False, indent=2))
@@ -88,6 +90,8 @@ def cmd_download(args: argparse.Namespace) -> int:
         expected_duration=args.duration,
         sources=_parse_sources(args.sources),
         base_url=args.base_url,
+        max_inspect=args.max_inspect,
+        allow_preview=args.allow_preview,
     )
     best = res.get("best")
     if not best:
@@ -306,18 +310,18 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--apply", action="store_true")
     sp.set_defaults(func=cmd_replace)
     sp = sub.add_parser("web", help="Launch local MusicDL Studio Web UI integrated with foobar2000")
-    sp.add_argument("--host", default="0.0.0.0", help="Bind host (default: %(default)s)")
+    sp.add_argument("--host", default="127.0.0.1", help="Bind host (default: %(default)s)")
     sp.add_argument("--port", type=int, default=18765, help="Bind port (default: %(default)s)")
     sp.add_argument("--dir", default=str(DEFAULT_MUSIC_DIR), help="Music library directory")
     sp.add_argument("--no-open", action="store_true", help="Do not open browser automatically")
     sp.set_defaults(func=cmd_web)
     sp = sub.add_parser("desktop", help="Launch MusicDL Studio as a native macOS desktop app")
-    sp.add_argument("--host", default="0.0.0.0", help="Bind host (default: %(default)s)")
+    sp.add_argument("--host", default="127.0.0.1", help="Bind host (default: %(default)s)")
     sp.add_argument("--port", type=int, default=18765, help="Bind port (default: %(default)s)")
     sp.add_argument("--dir", default=str(DEFAULT_MUSIC_DIR), help="Music library directory")
     sp.set_defaults(func=cmd_desktop)
     sp = sub.add_parser("watch-foobar", help="Watch foobar2000 and auto-start/stop MusicDL Studio")
-    sp.add_argument("--host", default="0.0.0.0", help="Bind host (default: %(default)s)")
+    sp.add_argument("--host", default="127.0.0.1", help="Bind host (default: %(default)s)")
     sp.add_argument("--port", type=int, default=18765, help="Bind port (default: %(default)s)")
     sp.add_argument("--dir", default=str(DEFAULT_MUSIC_DIR), help="Music library directory")
     sp.add_argument("--interval", type=float, default=2.0, help="Poll interval in seconds (default: %(default)s)")

@@ -841,24 +841,24 @@ class _WebAppState:
                         return True
                     self.playlists.set_tracks(pl_id, slot_files)
                     return True
-        m_new = _TRACK_PREFIX_RE.match(stem_nfc)
-        if m_new:
-            new_num = int(m_new.group(1))
-            pl = self.playlists.get_playlist(pl_id)
-            if pl is not None:
-                tracks = list(pl.get("tracks") or [])
-                if rel in tracks:
-                    return False
-                insert_at = len(tracks)
-                for i, existing in enumerate(tracks):
-                    ex_stem = unicodedata.normalize("NFC", Path(existing).stem)
-                    m_ex = _TRACK_PREFIX_RE.match(ex_stem)
-                    if m_ex and int(m_ex.group(1)) > new_num:
-                        insert_at = i
-                        break
-                tracks.insert(insert_at, rel)
-                self.playlists.set_tracks(pl_id, tracks)
-                return True
+            m_new = _TRACK_PREFIX_RE.match(stem_nfc)
+            if m_new:
+                new_num = int(m_new.group(1))
+                pl = self.playlists.get_playlist(pl_id)
+                if pl is not None:
+                    tracks = list(pl.get("tracks") or [])
+                    if any(unicodedata.normalize("NFC", t) == rel_nfc for t in tracks):
+                        return False
+                    insert_at = len(tracks)
+                    for i, existing in enumerate(tracks):
+                        ex_stem = unicodedata.normalize("NFC", Path(existing).stem)
+                        m_ex = _TRACK_PREFIX_RE.match(ex_stem)
+                        if m_ex and int(m_ex.group(1)) > new_num:
+                            insert_at = i
+                            break
+                    tracks.insert(insert_at, rel)
+                    self.playlists.set_tracks(pl_id, tracks)
+                    return True
         res = self.playlists.add_tracks(pl_id, [rel])
         return res.get("added", 0) > 0
 

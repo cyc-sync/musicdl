@@ -73,6 +73,7 @@ class LibraryIndex:
 
     def __init__(self, music_dir: Path | str, db_path: Path | str | None = None, manifest_path: Path | str | None = None,) -> None:
         self.music_dir = Path(music_dir)
+        self._resolved_music_dir = self.music_dir.resolve()
         self._db_path = Path(db_path) if db_path else DEFAULT_LIBRARY_DB_PATH
         self._manifest_path = Path(manifest_path) if manifest_path else None
         self._lock = threading.RLock()
@@ -409,9 +410,12 @@ class LibraryIndex:
     def upsert_track(self, resolved: Path, lossless_info: dict[str, Any] | None = None,) -> dict[str, Any]:
         resolved = Path(resolved)
         try:
-            rel = normalize_track_key(str(resolved.relative_to(self.music_dir)))
+            rel = normalize_track_key(str(resolved.resolve().relative_to(self._resolved_music_dir)))
         except ValueError:
-            rel = normalize_track_key(resolved.name)
+            try:
+                rel = normalize_track_key(str(resolved.relative_to(self.music_dir)))
+            except ValueError:
+                rel = normalize_track_key(resolved.name)
         try:
             st = resolved.stat()
             mtime = st.st_mtime
