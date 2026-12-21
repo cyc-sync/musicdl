@@ -498,7 +498,45 @@ class LibraryIndex:
         limit: int = 100,
         offset: int = 0,
     ) -> dict[str, Any]:
-        with self._lock: all_rows = self._conn.execute("SELECT * FROM tracks").fetchall()
+        full_q, q_tokens = _search_tokens(q)
+        genre_lower = genre.strip().lower()
+        year_prefix = year.strip()[:4]
+        verdict_norm = verdict.strip().lower()
+        true_set = set(TRUE_LOSSLESS_VERDICTS)
+        fake_set = set(FAKE_LOSSLESS_VERDICTS)
+        lossless_exts = {".flac", ".wav", ".alac", ".ape"}
+        with self._lock:
+            all_rows = self._conn.execute(
+                "SELECT ext, issues_json FROM tracks"
+            ).fetchall()
+            where_clauses: list[str] = []
+            params: list[Any] = []
+            if ext:
+                where_clauses.append("ext = ?")
+                params.append(ext)
+            if min_sample_rate:
+                where_clauses.append("sample_rate >= ?")
+                params.append(int(min_sample_rate))
+            if issue_only:
+                where_clauses.append("issues_json != '[]' AND issues_json != ''")
+            if verdict_norm:
+                if verdict_norm == "true":
+                    where_clauses.append(f"LOWER(COALESCE(lossless_verdict,'')) IN ({','.join('?' for _ in TRUE_LOSSLESS_VERDICTS)})")
+                    params.extend(TRUE_LOSSLESS_VERDICTS)
+                elif verdict_norm == "fake":
+                    where_clauses.append(f"LOWER(COALESCE(lossless_verdict,'')) IN ({','.join('?' for _ in FAKE_LOSSLESS_VERDICTS)})")
+                    params.extend(FAKE_LOSSLESS_VERDICTS)
+                elif verdict_norm == "unchecked":
+                    where_clauses.append("(lossless_verdict IS NULL OR TRIM(lossless_verdict) = '')")
+                    where_clauses.append(f"LOWER(ext) IN ({','.join('?' for _ in lossless_exts)})")
+                    params.extend(sorted(lossless_exts))
+                else:
+                    where_clauses.append("LOWER(COALESCE(lossless_verdict,'')) = ?")
+                    params.append(verdict_norm)
+            sql = "SELECT * FROM tracks"
+            if where_clauses:
+                sql += " WHERE " + " AND ".join(where_clauses)
+            candidate_rows = self._conn.execute(sql, params).fetchall()
         total_tracks = len(all_rows)
         flagged_tracks = 0
         ext_counts: dict[str, int] = {}
@@ -514,33 +552,15 @@ class LibraryIndex:
             for iss in issues: issue_counts[iss] = issue_counts.get(iss, 0) + 1
         scanned_at = self._get_meta("scanned_at")
         filtered: list[tuple[int, sqlite3.Row]] = []
-        full_q, q_tokens = _search_tokens(q)
-        genre_lower = genre.strip().lower()
-        year_prefix = year.strip()[:4]
-        verdict_norm = verdict.strip().lower()
-        true_set = set(TRUE_LOSSLESS_VERDICTS)
-        fake_set = set(FAKE_LOSSLESS_VERDICTS)
-        lossless_exts = {".flac", ".wav", ".alac", ".ape"}
-        for row in all_rows:
+        for row in candidate_rows:
             issues_raw = row["issues_json"]
             try:
                 issues = json.loads(issues_raw) if issues_raw else []
             except (json.JSONDecodeError, TypeError): issues = []
             if issue_only and not issues: continue
             if issue and issue not in issues: continue
-            if ext and row["ext"] != ext: continue
             if genre_lower and genre_lower not in (row["genre"] or "").lower(): continue
             if year_prefix and not (row["date"] or "").strip().startswith(year_prefix): continue
-            if min_sample_rate and int(row["sample_rate"] or 0) < min_sample_rate: continue
-            if verdict_norm:
-                rv = (row["lossless_verdict"] or "").strip().lower()
-                if verdict_norm == "true":
-                    if rv not in true_set: continue
-                elif verdict_norm == "fake":
-                    if rv not in fake_set: continue
-                elif verdict_norm == "unchecked":
-                    if rv or (row["ext"] or "").lower() not in lossless_exts: continue
-                elif rv != verdict_norm: continue
             score = 0
             if q_tokens:
                 score = _score_track_match(row, full_q, q_tokens)

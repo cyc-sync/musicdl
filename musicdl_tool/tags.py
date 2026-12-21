@@ -304,7 +304,7 @@ def embed_cover(path: Path, image_bytes: bytes) -> None:
     safe_save_mutagen(audio_probe, path, save_fn=_mutate)
 
 def apply_tag_plan(plan_path: str | Path, music_dir: str | Path, dry_run: bool = True,) -> dict[str, Any]:
-    root = Path(music_dir)
+    root = Path(music_dir).resolve()
     plan_raw = json.loads(Path(plan_path).read_text(encoding="utf-8"))
     items = plan_raw.get("changes", plan_raw) if isinstance(plan_raw, dict) else plan_raw
     if not isinstance(items, list): raise ValueError("Tag plan JSON must be a list or an object with a 'changes' list")
@@ -317,7 +317,12 @@ def apply_tag_plan(plan_path: str | Path, music_dir: str | Path, dry_run: bool =
         rel_file = entry.get("file")
         updates = entry.get("updates") or {}
         if not rel_file or not updates: continue
-        target = root / rel_file
+        target = (root / str(rel_file)).resolve()
+        try:
+            target.relative_to(root)
+        except ValueError:
+            errors.append({"file": rel_file, "error": "invalid_path"})
+            continue
         if not target.exists():
             errors.append({"file": rel_file, "error": "file_not_found"})
             continue
@@ -333,8 +338,11 @@ def apply_tag_plan(plan_path: str | Path, music_dir: str | Path, dry_run: bool =
         ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
         backup_file = BACKUP_DIR / f"tags_backup_{ts}.json"
         atomic_write_json(backup_file, backup_records)
-    # Phase 2: execute writes
-    if not dry_run:
+    # Phase 2: execute writes (or report preview in dry_run mode)
+    if dry_run:
+        for op in pending_ops:
+            applied.append({"file": op["rel_file"], "diff": op["diff"]})
+    else:
         for op in pending_ops:
             try:
                 write_tags(op["target"], {k: v["after"] for k, v in op["diff"].items()})

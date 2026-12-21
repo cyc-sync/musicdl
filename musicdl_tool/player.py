@@ -935,6 +935,7 @@ class AudioPlayer:
                             self._last_position = self._start_offset + (self._played_frames / float(actual_rate))
                 return False
 
+            stream: sd.OutputStream | None = None
             try:
                 stream = sd.OutputStream(
                     samplerate=actual_rate,

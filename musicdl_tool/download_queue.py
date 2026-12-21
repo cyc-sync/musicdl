@@ -144,31 +144,35 @@ class DownloadQueueManager:
         d["target_dir"] = str(d.get("target_dir") or "")
         return d
 
+    def _update_job_locked(self, job_id: str, *, force_db: bool = True, **fields: Any) -> None:
+        """Update live job state and optionally flush to SQLite. Caller must hold ``self._lock``."""
+        live = self._live_jobs.get(job_id)
+        if live is not None: live.update(fields)
+        should_flush = force_db
+        if not should_flush:
+            last = self._last_db_flush.get(job_id, 0.0)
+            if time.time() - last >= 0.35: should_flush = True
+        if should_flush and not self._conn_closed:
+            try:
+                set_parts = []
+                values: list[Any] = []
+                for k, v in fields.items():
+                    if isinstance(v, bool): v = int(v)
+                    set_parts.append(f"{k}=?")
+                    values.append(v)
+                set_parts.append("updated_at=?")
+                values.append(time.time())
+                values.append(job_id)
+                sql = f"UPDATE download_jobs SET {', '.join(set_parts)} WHERE job_id=?"
+                self._conn.execute(sql, values)
+                self._conn.commit()
+                self._last_db_flush[job_id] = time.time()
+            except sqlite3.ProgrammingError:
+                pass  # Connection closed during shutdown
+
     def _update_job(self, job_id: str, *, force_db: bool = True, **fields: Any) -> None:
         with self._lock:
-            live = self._live_jobs.get(job_id)
-            if live is not None: live.update(fields)
-            should_flush = force_db
-            if not should_flush:
-                last = self._last_db_flush.get(job_id, 0.0)
-                if time.time() - last >= 0.35: should_flush = True
-            if should_flush and not self._conn_closed:
-                try:
-                    set_parts = []
-                    values: list[Any] = []
-                    for k, v in fields.items():
-                        if isinstance(v, bool): v = int(v)
-                        set_parts.append(f"{k}=?")
-                        values.append(v)
-                    set_parts.append("updated_at=?")
-                    values.append(time.time())
-                    values.append(job_id)
-                    sql = f"UPDATE download_jobs SET {', '.join(set_parts)} WHERE job_id=?"
-                    self._conn.execute(sql, values)
-                    self._conn.commit()
-                    self._last_db_flush[job_id] = time.time()
-                except sqlite3.ProgrammingError:
-                    pass  # Connection closed during shutdown
+            self._update_job_locked(job_id, force_db=force_db, **fields)
 
     def _read_job(self, job_id: str) -> dict[str, Any] | None:
         row = self._conn.execute("SELECT * FROM download_jobs WHERE job_id=?", (job_id,)).fetchone()
@@ -455,10 +459,23 @@ class DownloadQueueManager:
                 except ValueError: rel_file = str(saved_path)
                 played = False
             # Check cancel again before marking done
+            with self._lock:
+                is_owner = self._cancel_events.get(job_id) is cancel_event
+            if not is_owner:
+                return
             if cancel_event.is_set(): raise _DownloadCancelledError()
-            self._update_job(job_id, force_db=True, stage="done", file=rel_file, path=str(saved_path), played=played, percent=100.0, postprocess_summary=postprocess_summary,)
-        except _DownloadCancelledError: self._update_job(job_id, force_db=True, stage="cancelled", error="已取消")
-        except Exception as exc: self._update_job(job_id, force_db=True, stage="error", error=str(exc))
+            with self._lock:
+                if self._cancel_events.get(job_id) is not cancel_event:
+                    return
+                self._update_job_locked(job_id, force_db=True, stage="done", file=rel_file, path=str(saved_path), played=played, percent=100.0, postprocess_summary=postprocess_summary)
+        except _DownloadCancelledError:
+            with self._lock:
+                if self._cancel_events.get(job_id) is cancel_event:
+                    self._update_job_locked(job_id, force_db=True, stage="cancelled", error="已取消")
+        except Exception as exc:
+            with self._lock:
+                if self._cancel_events.get(job_id) is cancel_event:
+                    self._update_job_locked(job_id, force_db=True, stage="error", error=str(exc))
         finally:
             with self._lock:
                 # Only cleanup if the cancel_event matches (so retry isn't clobbered)

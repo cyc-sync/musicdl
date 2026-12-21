@@ -492,10 +492,7 @@ def _load_manifest(manifest_path: Path) -> dict[str, Any] | None:
 
 def _save_manifest(manifest_path: Path, data: dict[str, Any]) -> None:
     with _MANIFEST_LOCK:
-        manifest_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = manifest_path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp, manifest_path)
+        atomic_write_json(manifest_path, data, indent=2)
 
 def _ensure_manifest(music_dir: Path, manifest_path: Path, force_rescan: bool = False) -> dict[str, Any]:
     if not force_rescan:
@@ -699,6 +696,7 @@ class _WebAppState:
         self._active_play_file: str | None = None
         self._active_play_meta: dict[str, Any] = {}
         self._active_play_started: float = 0.0
+        self._active_play_accum: float = 0.0
         self._active_play_dur: float = 0.0
         self._play_stats_lock = threading.Lock()
         self._pin_rate_lock = threading.Lock()
@@ -709,7 +707,7 @@ class _WebAppState:
         self._album_slots_lock = threading.Lock()
         self._album_playlist_slots: dict[str, list[dict[str, Any]]] = {}
         self._album_context_lock = threading.Lock()
-        self._album_context: dict[str, dict[str, Any]] = {}
+        self._album_context: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self.player.add_listener(self._on_player_event)
         self.media_controller: MacOSMediaController | None = None
         if enable_media_controller:
@@ -736,9 +734,11 @@ class _WebAppState:
     def _flush_active_play(self) -> None:
         record_args: tuple[str, dict[str, Any], float, bool, bool] | None = None
         with self._play_stats_lock:
-            if not self._active_play_file or self._active_play_started <= 0:
+            if not self._active_play_file:
                 return
-            listened = max(0.0, time.time() - self._active_play_started)
+            listened = self._active_play_accum
+            if self._active_play_started > 0:
+                listened += max(0.0, time.monotonic() - self._active_play_started)
             if listened >= 5.0:
                 dur = max(0.0, self._active_play_dur)
                 completed = (dur > 0 and listened >= max(30.0, dur * 0.75)) or listened >= 180.0
@@ -747,6 +747,7 @@ class _WebAppState:
             self._active_play_file = None
             self._active_play_meta = {}
             self._active_play_started = 0.0
+            self._active_play_accum = 0.0
             self._active_play_dur = 0.0
         if record_args is not None:
             file_k, meta_d, listened_s, completed_b, skipped_b = record_args
@@ -763,15 +764,22 @@ class _WebAppState:
         if event_type == "track_changed":
             with self._play_stats_lock:
                 if cur and cur != self._active_play_file:
-                    need_flush = bool(self._active_play_file and self._active_play_started > 0)
+                    need_flush = bool(self._active_play_file and (self._active_play_started > 0 or self._active_play_accum > 0))
             if need_flush:
                 self._flush_active_play()
             with self._play_stats_lock:
                 if cur and cur != self._active_play_file:
                     self._active_play_file = str(cur)
                     self._active_play_meta = dict(snapshot.get("track") or {})
-                    self._active_play_started = time.time()
+                    self._active_play_accum = 0.0
+                    self._active_play_started = time.monotonic() if status == "playing" else 0.0
                     self._active_play_dur = float(snapshot.get("duration") or 0.0)
+                elif cur == self._active_play_file:
+                    if status == "playing" and self._active_play_started <= 0:
+                        self._active_play_started = time.monotonic()
+                    elif status != "playing" and self._active_play_started > 0:
+                        self._active_play_accum += max(0.0, time.monotonic() - self._active_play_started)
+                        self._active_play_started = 0.0
                 if cur and cur != self._last_recent_file:
                     self._last_recent_file = str(cur)
                     record_recent_file = str(cur)
@@ -784,24 +792,54 @@ class _WebAppState:
             with self._play_stats_lock:
                 if cur == self._active_play_file:
                     self._active_play_dur = float(snapshot.get("duration") or self._active_play_dur)
-        elif event_type == "state_changed" and status == "stopped":
-            self._flush_active_play()
+                    if status == "playing" and self._active_play_started <= 0:
+                        self._active_play_started = time.monotonic()
+        elif event_type == "state_changed":
+            if status == "stopped":
+                self._flush_active_play()
+            elif status == "paused":
+                with self._play_stats_lock:
+                    if self._active_play_file and self._active_play_started > 0:
+                        self._active_play_accum += max(0.0, time.monotonic() - self._active_play_started)
+                        self._active_play_started = 0.0
+            elif status == "playing":
+                with self._play_stats_lock:
+                    if self._active_play_file and self._active_play_started <= 0:
+                        self._active_play_started = time.monotonic()
         self._broadcast_sse(event_type, snapshot)
 
     def _insert_track_into_playlist_ordered(self, pl_id: str, rel: str, stem: str) -> bool:
         stem_nfc = unicodedata.normalize("NFC", stem)
+        rel_nfc = unicodedata.normalize("NFC", rel)
         with self._album_slots_lock:
             slots = self._album_playlist_slots.get(pl_id)
             if slots is not None:
-                matched_slot = False
-                for slot in slots:
+                matched_idx = -1
+                for idx, slot in enumerate(slots):
                     if slot.get("stem") == stem_nfc:
                         slot["file"] = rel
-                        matched_slot = True
+                        matched_idx = idx
                         break
-                if matched_slot:
-                    ordered = [str(s["file"]) for s in slots if s.get("file")]
-                    self.playlists.set_tracks(pl_id, ordered)
+                if matched_idx >= 0:
+                    slot_files = [str(s["file"]) for s in slots if s.get("file")]
+                    if all(s.get("file") for s in slots):
+                        self._album_playlist_slots.pop(pl_id, None)
+                    pl = self.playlists.get_playlist(pl_id)
+                    if pl is not None:
+                        tracks = list(pl.get("tracks") or [])
+                        if any(unicodedata.normalize("NFC", t) == rel_nfc for t in tracks):
+                            return False
+                        slot_order = {unicodedata.normalize("NFC", str(s.get("file") or "")): i for i, s in enumerate(slots) if s.get("file")}
+                        insert_at = len(tracks)
+                        for i, existing in enumerate(tracks):
+                            ex_pos = slot_order.get(unicodedata.normalize("NFC", existing))
+                            if ex_pos is not None and ex_pos > matched_idx:
+                                insert_at = i
+                                break
+                        tracks.insert(insert_at, rel)
+                        self.playlists.set_tracks(pl_id, tracks)
+                        return True
+                    self.playlists.set_tracks(pl_id, slot_files)
                     return True
         m_new = _TRACK_PREFIX_RE.match(stem_nfc)
         if m_new:
@@ -824,6 +862,8 @@ class _WebAppState:
         res = self.playlists.add_tracks(pl_id, [rel])
         return res.get("added", 0) > 0
 
+    _MAX_ALBUM_CONTEXT = 16
+
     def _register_album_context(
         self,
         resolved_dir: Path,
@@ -845,6 +885,9 @@ class _WebAppState:
                 "cover_bytes": prev.get("cover_bytes") if same_cover else None,
                 "cover_failed": prev.get("cover_failed", False) if same_cover else False,
             }
+            self._album_context.move_to_end(key)
+            while len(self._album_context) > self._MAX_ALBUM_CONTEXT:
+                self._album_context.popitem(last=False)
 
     def _get_album_context_for_dir(self, dir_path: Path) -> dict[str, Any] | None:
         key = str(dir_path.resolve())
@@ -852,6 +895,7 @@ class _WebAppState:
             ctx = self._album_context.get(key)
             if ctx is None:
                 return None
+            self._album_context.move_to_end(key)
             cover_url = str(ctx.get("cover_url") or "").strip()
             cover_bytes = ctx.get("cover_bytes")
             cover_failed = bool(ctx.get("cover_failed"))
@@ -1337,8 +1381,6 @@ def _make_handler(state: _WebAppState) -> type[BaseHTTPRequestHandler]:
                     self._send_json({"lan_ip": lan_ip, "port": state.server_port, "url": f"http://{lan_ip}:{state.server_port}/remote", "pin": state.remote_pin,})
                     return
                 if path == "/api/status":
-                    manifest = _load_manifest(state.manifest_path)
-                    go_healthy = False
                     env_status = _get_cached_env_status()
                     lib_status = state.library.get_status()
                     self._send_json(
