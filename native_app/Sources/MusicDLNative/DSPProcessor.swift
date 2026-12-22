@@ -2,7 +2,8 @@ import Accelerate
 import Foundation
 
 /// Real-time stereo Float32 DSP processor:
-/// 10-band biquad peaking EQ + Preamp + ReplayGain + safety-capped volume + soft limiter.
+/// 10-band biquad peaking EQ + Preamp + ReplayGain + safety-capped volume +
+/// click-free fade-in/fade-out ramp + soft limiter.
 final class DSPProcessor {
     private struct BiquadCoeffs {
         var b0: Float = 1
@@ -28,12 +29,17 @@ final class DSPProcessor {
     private var linearVolume: Float = 0.25
     private var muted: Bool = false
 
+    // Smooth click-free fade envelope (15 ms ramp)
+    private var fadeGain: Float = 1.0
+    private var fadeTarget: Float = 1.0
+    private var fadeStep: Float = 0.0
+
     private var coeffs: [BiquadCoeffs] = Array(repeating: BiquadCoeffs(), count: 10)
     private var stateL: [BiquadState] = Array(repeating: BiquadState(), count: 10)
     private var stateR: [BiquadState] = Array(repeating: BiquadState(), count: 10)
     private var activeBands: [Int] = []
 
-    func configure(sampleRate: Double, settings: DSPSettings, replayGainDb: Double) {
+    func configure(sampleRate: Double, settings: DSPSettings, replayGainDb: Double, startFadeIn: Bool = false) {
         lock.lock()
         defer { lock.unlock() }
         let srChanged = abs(self.sampleRate - sampleRate) > 1.0
@@ -45,8 +51,11 @@ final class DSPProcessor {
         self.muted = settings.muted
         self.linearVolume = Float(settings.clampedVolume)
         rebuildCoefficientsLocked()
-        if srChanged {
+        if srChanged || startFadeIn {
             resetStateLocked()
+        }
+        if startFadeIn {
+            triggerFadeInLocked(durationMs: 15.0)
         }
     }
 
@@ -64,10 +73,38 @@ final class DSPProcessor {
         rebuildCoefficientsLocked()
     }
 
+    func triggerFadeIn(durationMs: Double = 15.0) {
+        lock.lock()
+        defer { lock.unlock() }
+        triggerFadeInLocked(durationMs: durationMs)
+    }
+
+    func triggerFadeOut(durationMs: Double = 12.0) {
+        lock.lock()
+        defer { lock.unlock() }
+        let frames = max(1.0, sampleRate * (durationMs / 1000.0))
+        fadeTarget = 0.0
+        fadeStep = -Float(1.0 / frames)
+    }
+
+    func resetStateAndFadeIn(durationMs: Double = 15.0) {
+        lock.lock()
+        defer { lock.unlock() }
+        resetStateLocked()
+        triggerFadeInLocked(durationMs: durationMs)
+    }
+
     func resetState() {
         lock.lock()
         defer { lock.unlock() }
         resetStateLocked()
+    }
+
+    private func triggerFadeInLocked(durationMs: Double) {
+        let frames = max(1.0, sampleRate * (durationMs / 1000.0))
+        fadeGain = 0.0
+        fadeTarget = 1.0
+        fadeStep = Float(1.0 / frames)
     }
 
     /// Process interleaved stereo Float32 samples in-place (`frameCount * 2` floats).
@@ -77,8 +114,9 @@ final class DSPProcessor {
         defer { lock.unlock() }
 
         let totalSamples = frameCount * 2
-        if muted || linearVolume <= 0.0001 {
+        if muted || linearVolume <= 0.0001 || (fadeGain <= 0.00001 && fadeTarget == 0.0) {
             memset(buffer, 0, totalSamples * MemoryLayout<Float>.size)
+            fadeGain = fadeTarget == 0.0 ? 0.0 : fadeGain
             return
         }
 
@@ -86,6 +124,7 @@ final class DSPProcessor {
         let totalDb = replayGainDb + (eqEnabled ? eqPreampDb : 0.0)
         let dbLinear = Float(pow(10.0, totalDb / 20.0))
         let gain = linearVolume * dbLinear
+        let isRamping = (fadeStep != 0.0) && (fadeGain != fadeTarget)
 
         if eqEnabled && !activeBands.isEmpty {
             for f in 0..<frameCount {
@@ -106,17 +145,39 @@ final class DSPProcessor {
                     stateR[b] = sR
                     r = yR
                 }
-                buffer[idx] = Self.softClip(l * gain)
-                buffer[idx + 1] = Self.softClip(r * gain)
+                let effGain = gain * nextFadeGainLocked()
+                buffer[idx] = Self.softClip(l * effGain)
+                buffer[idx + 1] = Self.softClip(r * effGain)
+            }
+        } else if isRamping {
+            for f in 0..<frameCount {
+                let effGain = gain * nextFadeGainLocked()
+                let idx = f * 2
+                buffer[idx] = Self.softClip(buffer[idx] * effGain)
+                buffer[idx + 1] = Self.softClip(buffer[idx + 1] * effGain)
             }
         } else {
-            // Fast vDSP vectorized path when EQ is flat or disabled
-            var g = gain
+            // Fast vDSP vectorized path when EQ is flat/disabled and not ramping
+            var g = gain * fadeGain
             vDSP_vsmul(buffer, 1, &g, buffer, 1, vDSP_Length(totalSamples))
             var lo: Float = -1.0
             var hi: Float = 1.0
             vDSP_vclip(buffer, 1, &lo, &hi, buffer, 1, vDSP_Length(totalSamples))
         }
+    }
+
+    @inline(__always)
+    private func nextFadeGainLocked() -> Float {
+        if fadeGain == fadeTarget || fadeStep == 0.0 { return fadeGain }
+        let g = fadeGain
+        let next = fadeGain + fadeStep
+        if (fadeStep > 0 && next >= fadeTarget) || (fadeStep < 0 && next <= fadeTarget) {
+            fadeGain = fadeTarget
+            fadeStep = 0.0
+        } else {
+            fadeGain = next
+        }
+        return g
     }
 
     @inline(__always)

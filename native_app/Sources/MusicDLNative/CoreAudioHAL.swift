@@ -54,10 +54,37 @@ enum CoreAudioHAL {
     static func findDevice(named name: String) -> AudioOutputDevice? {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
-        let devices = listOutputDevices()
-        if let exact = devices.first(where: { $0.name == trimmed }) { return exact }
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(
+            AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size
+        ) == noErr, size > 0 else { return nil }
+
+        let count = Int(size) / MemoryLayout<AudioDeviceID>.size
+        var ids = [AudioDeviceID](repeating: 0, count: count)
+        guard AudioObjectGetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &ids
+        ) == noErr else { return nil }
+
         let lower = trimmed.lowercased()
-        return devices.first(where: { $0.name.lowercased().contains(lower) })
+        var partialMatch: AudioOutputDevice?
+        for devID in ids {
+            guard hasOutputStreams(devID),
+                  let devName = stringProperty(devID, selector: kAudioObjectPropertyName),
+                  let uid = stringProperty(devID, selector: kAudioDevicePropertyDeviceUID)
+            else { continue }
+            if devName == trimmed {
+                return AudioOutputDevice(id: devID, uid: uid, name: devName, nominalSampleRate: 0, availableSampleRates: [])
+            }
+            if partialMatch == nil && devName.lowercased().contains(lower) {
+                partialMatch = AudioOutputDevice(id: devID, uid: uid, name: devName, nominalSampleRate: 0, availableSampleRates: [])
+            }
+        }
+        return partialMatch
     }
 
     static func getNominalSampleRate(_ deviceID: AudioDeviceID) -> Double? {
