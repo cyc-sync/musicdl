@@ -4,13 +4,14 @@ import Foundation
 import ImageIO
 import SQLite3
 
-/// Direct SQLite3 library reader + JSON persistence for playlists & DSP settings.
-final class LibraryStore {
+/// Direct SQLite3 library reader + JSON persistence for playlists, DSP & playback snapshot.
+final class LibraryStore: @unchecked Sendable {
     let projectRoot: URL
     let musicDir: URL
     let libraryDBPath: URL
     let playlistsPath: URL
     let playerStatePath: URL
+    let playbackSnapshotPath: URL
 
     private let coverCache = NSCache<NSString, NSImage>()
 
@@ -26,14 +27,14 @@ final class LibraryStore {
         self.libraryDBPath = dataDir.appendingPathComponent("library.db")
         self.playlistsPath = dataDir.appendingPathComponent("playlists.json")
         self.playerStatePath = dataDir.appendingPathComponent("player_state.json")
-        coverCache.countLimit = 60
+        self.playbackSnapshotPath = dataDir.appendingPathComponent("player_state.playback.json")
+        coverCache.countLimit = 80
     }
 
     static func detectProjectRoot() -> URL {
         if let env = ProcessInfo.processInfo.environment["MUSICDL_PROJECT_ROOT"], !env.isEmpty {
             return URL(fileURLWithPath: env)
         }
-        // Walk up from executable or cwd to locate data/library.db
         let candidates: [URL] = [
             URL(fileURLWithPath: FileManager.default.currentDirectoryPath),
             Bundle.main.bundleURL.deletingLastPathComponent(),
@@ -172,21 +173,69 @@ final class LibraryStore {
         try? atomicWrite(data, to: playerStatePath)
     }
 
-    /// Lightweight native ReplayGain reader (FLAC Vorbis comments / general ASCII tag scan in header).
+    func loadPlaybackSnapshot() -> PlaybackSnapshot? {
+        guard let data = try? Data(contentsOf: playbackSnapshotPath),
+              let decoded = try? JSONDecoder().decode(PlaybackSnapshot.self, from: data)
+        else {
+            return nil
+        }
+        return decoded
+    }
+
+    func savePlaybackSnapshot(_ snapshot: PlaybackSnapshot) {
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.prettyPrinted]
+        guard let data = try? enc.encode(snapshot) else { return }
+        try? atomicWrite(data, to: playbackSnapshotPath)
+    }
+
+    /// Native Swift .m3u / .m3u8 parser resolving entries relative to musicDir.
+    func parseM3UFile(url: URL, knownFiles: Set<String>) -> [String] {
+        guard let text = (try? String(contentsOf: url, encoding: .utf8))
+            ?? (try? String(contentsOf: url, encoding: .isoLatin1))
+        else { return [] }
+
+        let basePrefix = musicDir.path.hasSuffix("/") ? musicDir.path : musicDir.path + "/"
+        var result: [String] = []
+        var seen = Set<String>()
+
+        for rawLine in text.components(separatedBy: .newlines) {
+            var line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.isEmpty || line.hasPrefix("#") { continue }
+            if line.hasPrefix("file://") {
+                line = line.dropFirst(7).removingPercentEncoding ?? String(line.dropFirst(7))
+            }
+            line = line.replacingOccurrences(of: "\\", with: "/")
+            var rel = line
+            if rel.hasPrefix(basePrefix) {
+                rel = String(rel.dropFirst(basePrefix.count))
+            }
+            let nfc = rel.precomposedStringWithCanonicalMapping
+            if knownFiles.contains(nfc), !seen.contains(nfc) {
+                seen.insert(nfc)
+                result.append(nfc)
+            } else if resolveAudioURL(for: nfc) != nil, !seen.contains(nfc) {
+                seen.insert(nfc)
+                result.append(nfc)
+            }
+        }
+        return result
+    }
+
+    /// Native ReplayGain reader supporting FLAC/Vorbis/ID3/MP4 REPLAYGAIN_* and Opus/Ogg R128_* (Q7.8).
     func readReplayGainDb(url: URL, mode: ReplayGainMode) -> Double {
         guard mode != .off else { return 0.0 }
         guard let fh = try? FileHandle(forReadingFrom: url) else { return 0.0 }
         defer { try? fh.close() }
-        // Read first 128 KB of header metadata — sufficient for FLAC/ID3/MP4 tags with negligible I/O.
         let headerData = (try? fh.read(upToCount: 131_072)) ?? Data()
         guard !headerData.isEmpty else { return 0.0 }
         let ascii = String(decoding: headerData, as: UTF8.self).lowercased()
 
-        let keys: [String] = mode == .album
+        let rgKeys: [String] = mode == .album
             ? ["replaygain_album_gain=", "replaygain_track_gain="]
             : ["replaygain_track_gain=", "replaygain_album_gain="]
 
-        for key in keys {
+        for key in rgKeys {
             if let range = ascii.range(of: key) {
                 let tail = ascii[range.upperBound...].prefix(24)
                 if let val = Self.parseFirstFloat(String(tail)) {
@@ -194,10 +243,24 @@ final class LibraryStore {
                 }
             }
         }
+
+        // Opus / Ogg R128_TRACK_GAIN / R128_ALBUM_GAIN (Q7.8 fixed-point: value / 256.0 dB)
+        let r128Keys: [String] = mode == .album
+            ? ["r128_album_gain=", "r128_track_gain="]
+            : ["r128_track_gain=", "r128_album_gain="]
+
+        for key in r128Keys {
+            if let range = ascii.range(of: key) {
+                let tail = ascii[range.upperBound...].prefix(16)
+                if let rawVal = Self.parseFirstFloat(String(tail)) {
+                    return max(-24.0, min(12.0, rawVal / 256.0))
+                }
+            }
+        }
         return 0.0
     }
 
-    /// Load and downsample embedded cover art (96px) with strict 60-item LRU cache.
+    /// Load and downsample embedded cover art (160px) with bounded 80-item LRU cache.
     func loadCoverThumbnail(for relativePath: String) -> NSImage? {
         let key = relativePath as NSString
         if let cached = coverCache.object(forKey: key) {
@@ -212,7 +275,6 @@ final class LibraryStore {
     }
 
     private static func extractArtworkData(from url: URL) -> Data? {
-        // Fast FLAC METADATA_BLOCK_PICTURE parser (avoids AVAsset overhead for FLAC)
         if url.pathExtension.lowercased() == "flac",
            let data = extractFlacPicture(url: url) {
             return data
@@ -228,7 +290,7 @@ final class LibraryStore {
         guard let fh = try? FileHandle(forReadingFrom: url) else { return nil }
         defer { try? fh.close() }
         guard let magic = try? fh.read(upToCount: 4),
-              magic == Data([0x66, 0x4C, 0x61, 0x43]) else { return nil } // "fLaC"
+              magic == Data([0x66, 0x4C, 0x61, 0x43]) else { return nil }
 
         var isLast = false
         while !isLast {
@@ -238,7 +300,6 @@ final class LibraryStore {
             let length = (Int(hdr[1]) << 16) | (Int(hdr[2]) << 8) | Int(hdr[3])
             if blockType == 6 && length > 32 && length < 16_000_000 {
                 guard let block = try? fh.read(upToCount: length), block.count == length else { return nil }
-                // Picture block: 4B type + 4B mimeLen + mime + 4B descLen + desc + 16B dims + 4B dataLen + data
                 var offset = 4
                 guard offset + 4 <= block.count else { return nil }
                 let mimeLen = readU32BE(block, offset)

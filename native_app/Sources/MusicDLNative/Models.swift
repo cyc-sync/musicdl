@@ -28,6 +28,28 @@ struct Track: Identifiable, Hashable {
         return "未知歌手"
     }
 
+    var displayAlbum: String {
+        album.isEmpty ? "未知专辑" : album
+    }
+
+    var isHiRes: Bool {
+        sampleRate > 48000 || bitsPerSample >= 24
+    }
+
+    var isTrueLossless: Bool {
+        guard let v = losslessVerdict?.lowercased() else { return false }
+        return ["likely_lossless", "lossless", "true_lossless", "real_lossless"].contains(v)
+    }
+
+    var isSuspectFake: Bool {
+        guard let v = losslessVerdict?.lowercased() else { return false }
+        return [
+            "fake_upsampled", "fake_lossy_transcode", "suspicious_cutoff",
+            "suspect", "fake", "lossy_transcode", "fake_lossless",
+            "suspected_fake", "suspect_fake",
+        ].contains(v)
+    }
+
     var formatBadge: String {
         let fmt = ext.replacingOccurrences(of: ".", with: "").uppercased()
         var parts: [String] = []
@@ -56,6 +78,58 @@ struct Track: Identifiable, Hashable {
         let s = total % 60
         return String(format: "%d:%02d", m, s)
     }
+}
+
+struct AlbumSummary: Identifiable, Hashable {
+    var id: String { name }
+    let name: String
+    let artist: String
+    let trackCount: Int
+    let totalDuration: Double
+    let sampleCoverFile: String
+    let tracks: [Track]
+}
+
+struct ArtistSummary: Identifiable, Hashable {
+    var id: String { name }
+    let name: String
+    let trackCount: Int
+    let albumCount: Int
+    let tracks: [Track]
+}
+
+enum SmartPlaylistKind: String, CaseIterable, Hashable {
+    case hires
+    case trueLossless = "true_lossless"
+    case suspectFake = "suspect_fake"
+    case recentAdded = "recent_added"
+
+    var title: String {
+        switch self {
+        case .hires: return "Hi-Res 高解析"
+        case .trueLossless: return "已验证真无损"
+        case .suspectFake: return "疑似假无损"
+        case .recentAdded: return "最近入库 Top 50"
+        }
+    }
+
+    var symbolName: String {
+        switch self {
+        case .hires: return "hifispeaker.fill"
+        case .trueLossless: return "checkmark.seal.fill"
+        case .suspectFake: return "exclamationmark.triangle"
+        case .recentAdded: return "clock.arrow.circlepath"
+        }
+    }
+}
+
+enum TrackSortKey: String, CaseIterable {
+    case defaultOrder = "默认"
+    case title = "歌名"
+    case artist = "歌手"
+    case duration = "时长"
+    case quality = "采样率"
+    case recent = "最近入库"
 }
 
 struct Playlist: Identifiable, Codable, Hashable {
@@ -98,6 +172,24 @@ struct PlaylistsStoreData: Codable {
         } else {
             recent = []
         }
+    }
+}
+
+struct PlaybackSnapshot: Codable {
+    var queue: [String] = []
+    var queueIndex: Int = -1
+    var currentFile: String? = nil
+    var playlistId: String? = nil
+    var playMode: String = "sequence"
+    var position: Double = 0.0
+
+    enum CodingKeys: String, CodingKey {
+        case queue
+        case queueIndex = "queue_index"
+        case currentFile = "current_file"
+        case playlistId = "playlist_id"
+        case playMode = "play_mode"
+        case position
     }
 }
 
@@ -160,7 +252,7 @@ struct DSPSettings: Codable, Equatable {
     var eqEnabled: Bool = false
     var eqGains: [Double] = Array(repeating: 0.0, count: 10)
     var eqPreampDb: Double = 0.0
-    var bufferMs: Int = 500
+    var bufferMs: Int = 80
     var volume: Double = 0.25
     var maxVolume: Double = 0.5
     var muted: Bool = false
@@ -200,6 +292,14 @@ struct DSPSettings: Codable, Equatable {
     static let eqBands: [Double] = [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000]
     static let eqBandLabels: [String] = ["31", "62", "125", "250", "500", "1k", "2k", "4k", "8k", "16k"]
     static let sampleRateOptions: [Int] = [44100, 48000, 88200, 96000, 176400, 192000]
+    static let bufferMsOptions: [Int] = [60, 100, 200, 350, 500]
+    static let availableSources: [(id: String, label: String)] = [
+        ("netease", "网易云"),
+        ("qq", "QQ音乐"),
+        ("kugou", "酷狗"),
+        ("kuwo", "酷我"),
+        ("migu", "咪咕"),
+    ]
 
     static let eqPresets: [(id: String, name: String, gains: [Double])] = [
         ("flat", "平直 (Flat)", [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
@@ -236,8 +336,9 @@ struct SearchResultItem: Identifiable, Hashable {
 
 struct DownloadJob: Identifiable {
     enum Status: Equatable {
-        case downloading
-        case done(String)
+        case downloading(Int)
+        case verifying
+        case done(String, String?)
         case failed(String)
     }
     let id = UUID()

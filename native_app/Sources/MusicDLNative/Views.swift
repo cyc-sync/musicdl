@@ -6,15 +6,22 @@ struct MainWindowView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            NavigationSplitView {
-                sidebar
-            } detail: {
-                detailContent
+            HStack(spacing: 0) {
+                NavigationSplitView {
+                    sidebar
+                } detail: {
+                    detailContent
+                }
+                if app.showQueueDrawer {
+                    Divider()
+                    QueueDrawerView()
+                        .frame(width: 280)
+                }
             }
             Divider()
             PlayerBarView()
         }
-        .frame(minWidth: 880, minHeight: 580)
+        .frame(minWidth: 960, minHeight: 600)
         .overlay(alignment: .top) {
             if let msg = app.statusMessage {
                 Text(msg)
@@ -43,6 +50,25 @@ struct MainWindowView: View {
             }
             .padding(20)
         }
+        .sheet(isPresented: Binding(
+            get: { app.renamingPlaylistID != nil },
+            set: { if !$0 { app.renamingPlaylistID = nil } }
+        )) {
+            VStack(spacing: 16) {
+                Text("重命名歌单").font(.headline)
+                TextField("输入新名称", text: $app.renamePlaylistName)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 260)
+                    .onSubmit(submitRenamePlaylist)
+                HStack {
+                    Button("取消") { app.renamingPlaylistID = nil }
+                    Button("保存", action: submitRenamePlaylist)
+                        .keyboardShortcut(.defaultAction)
+                        .disabled(app.renamePlaylistName.trimmingCharacters(in: .whitespaces).isEmpty)
+                }
+            }
+            .padding(20)
+        }
     }
 
     private func submitNewPlaylist() {
@@ -51,11 +77,23 @@ struct MainWindowView: View {
         app.showNewPlaylistSheet = false
     }
 
+    private func submitRenamePlaylist() {
+        if let pid = app.renamingPlaylistID {
+            app.renamePlaylist(id: pid, newName: app.renamePlaylistName)
+        }
+        app.renamingPlaylistID = nil
+        app.renamePlaylistName = ""
+    }
+
     private var sidebar: some View {
         List(selection: $app.selection) {
             Section("音乐") {
                 Label("本地曲库 (\(app.tracks.count))", systemImage: "music.note.list")
                     .tag(SidebarDestination.library)
+                Label("专辑 (\(app.albums.count))", systemImage: "square.stack")
+                    .tag(SidebarDestination.albums)
+                Label("歌手 (\(app.artists.count))", systemImage: "person.2")
+                    .tag(SidebarDestination.artists)
                 Label("我喜欢 (\(app.playlistsData.favorites.count))", systemImage: "heart.fill")
                     .tag(SidebarDestination.favorites)
                 Label("搜歌与下载", systemImage: "arrow.down.circle")
@@ -63,32 +101,48 @@ struct MainWindowView: View {
                 Label("DSP 与音频", systemImage: "slider.vertical.3")
                     .tag(SidebarDestination.dsp)
             }
+
+            Section("智能歌单") {
+                ForEach(SmartPlaylistKind.allCases, id: \.self) { kind in
+                    Label(kind.title, systemImage: kind.symbolName)
+                        .tag(SidebarDestination.smart(kind))
+                }
+            }
+
             Section {
                 ForEach(app.playlistsData.playlists) { pl in
                     Label("\(pl.name) (\(pl.tracks.count))", systemImage: "text.badge.plus")
                         .tag(SidebarDestination.playlist(pl.id))
                         .contextMenu {
+                            Button("重命名歌单") {
+                                app.renamingPlaylistID = pl.id
+                                app.renamePlaylistName = pl.name
+                            }
+                            Divider()
                             Button("删除歌单", role: .destructive) {
                                 app.deletePlaylist(id: pl.id)
                             }
                         }
                 }
             } header: {
-                HStack {
+                HStack(spacing: 6) {
                     Text("歌单")
                     Spacer()
-                    Button {
-                        app.showNewPlaylistSheet = true
+                    Menu {
+                        Button("新建空白歌单") { app.showNewPlaylistSheet = true }
+                        Button("导入 .m3u / .m3u8 歌单") { app.importM3UWithPanel() }
+                        Button("同步 foobar2000 歌单") { app.importFoobarPlaylists() }
                     } label: {
                         Image(systemName: "plus")
                     }
-                    .buttonStyle(.plain)
-                    .help("新建歌单")
+                    .menuStyle(.borderlessButton)
+                    .frame(width: 22)
+                    .help("新建或导入歌单")
                 }
             }
         }
         .listStyle(.sidebar)
-        .navigationSplitViewColumnWidth(min: 190, ideal: 220, max: 280)
+        .navigationSplitViewColumnWidth(min: 200, ideal: 230, max: 280)
     }
 
     @ViewBuilder
@@ -99,14 +153,28 @@ struct MainWindowView: View {
                 title: "本地曲库",
                 tracks: app.filteredLibraryTracks,
                 playlistID: nil,
-                showSearch: true
+                showSearchAndSort: true,
+                allowReorder: false
             )
+        case .albums:
+            AlbumsView()
+        case .artists:
+            ArtistsView()
         case .favorites:
             TrackListView(
                 title: "我喜欢的音乐",
                 tracks: app.favoriteTracks,
                 playlistID: nil,
-                showSearch: false
+                showSearchAndSort: false,
+                allowReorder: false
+            )
+        case .smart(let kind):
+            TrackListView(
+                title: kind.title,
+                tracks: app.smartPlaylistTracks(kind),
+                playlistID: nil,
+                showSearchAndSort: false,
+                allowReorder: false
             )
         case .playlist(let id):
             let name = app.playlistsData.playlists.first(where: { $0.id == id })?.name ?? "歌单"
@@ -114,7 +182,8 @@ struct MainWindowView: View {
                 title: name,
                 tracks: app.tracks(forPlaylistID: id),
                 playlistID: id,
-                showSearch: false
+                showSearchAndSort: false,
+                allowReorder: true
             )
         case .downloads:
             DownloadView()
@@ -124,18 +193,19 @@ struct MainWindowView: View {
     }
 }
 
-// MARK: - Track List View (Virtualizing SwiftUI List)
+// MARK: - Track List View (Virtualizing SwiftUI List + ScrollViewReader + Reorder)
 
 struct TrackListView: View {
     @EnvironmentObject var app: AppState
     let title: String
     let tracks: [Track]
     let playlistID: String?
-    let showSearch: Bool
+    let showSearchAndSort: Bool
+    let allowReorder: Bool
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 12) {
+            HStack(spacing: 10) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title).font(.title2.bold())
                     Text("\(tracks.count) 首曲目" + (app.isVolumeAvailable ? "" : " · 外置曲库未挂载"))
@@ -143,21 +213,46 @@ struct TrackListView: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
-                if showSearch {
+                if showSearchAndSort {
                     TextField("筛选歌名 / 歌手 / 专辑", text: $app.libraryFilter)
                         .textFieldStyle(.roundedBorder)
-                        .frame(width: 240)
+                        .frame(width: 210)
+
+                    Picker("排序", selection: $app.sortKey) {
+                        ForEach(TrackSortKey.allCases, id: \.self) { k in
+                            Text(k.rawValue).tag(k)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 96)
+
+                    Button {
+                        app.sortAscending.toggle()
+                    } label: {
+                        Image(systemName: app.sortAscending ? "arrow.up" : "arrow.down")
+                    }
+                    .help(app.sortAscending ? "升序" : "降序")
                 }
+
+                if app.currentTrack != nil {
+                    Button {
+                        app.locateCurrentTrack()
+                    } label: {
+                        Image(systemName: "scope")
+                    }
+                    .help("定位正在播放的曲目")
+                }
+
                 Button {
                     if let first = tracks.first {
-                        app.playTrack(first, inList: tracks)
+                        app.playTrack(first, inList: tracks, playlistID: playlistID)
                     }
                 } label: {
                     Label("播放全部", systemImage: "play.fill")
                 }
                 .disabled(tracks.isEmpty)
 
-                if showSearch {
+                if showSearchAndSort {
                     Button {
                         app.syncLibraryFromDisk()
                     } label: {
@@ -176,37 +271,56 @@ struct TrackListView: View {
                 ContentUnavailableView(
                     "暂无曲目",
                     systemImage: "music.note",
-                    description: Text(showSearch ? "未匹配到符合条件的本地歌曲" : "该歌单中还没有歌曲")
+                    description: Text(showSearchAndSort ? "未匹配到符合条件的本地歌曲" : "该列表中还没有歌曲")
                 )
             } else {
-                List(tracks) { track in
-                    TrackRowView(
-                        track: track,
-                        isCurrent: app.currentTrack?.file == track.file,
-                        isPlaying: app.isPlaying && app.currentTrack?.file == track.file,
-                        isFavorite: app.isFavorite(track),
-                        onPlay: { app.playTrack(track, inList: tracks) },
-                        onToggleFavorite: { app.toggleFavorite(track) }
-                    )
-                    .contextMenu {
-                        Button("播放") { app.playTrack(track, inList: tracks) }
-                        Button(app.isFavorite(track) ? "取消喜欢" : "添加到我喜欢") {
-                            app.toggleFavorite(track)
-                        }
-                        Menu("添加到歌单") {
-                            ForEach(app.playlistsData.playlists) { pl in
-                                Button(pl.name) { app.addTrack(track, toPlaylistID: pl.id) }
+                ScrollViewReader { proxy in
+                    List {
+                        ForEach(tracks) { track in
+                            TrackRowView(
+                                track: track,
+                                isCurrent: app.currentTrack?.file == track.file,
+                                isPlaying: app.isPlaying && app.currentTrack?.file == track.file,
+                                isFavorite: app.isFavorite(track),
+                                onPlay: { app.playTrack(track, inList: tracks, playlistID: playlistID) },
+                                onToggleFavorite: { app.toggleFavorite(track) }
+                            )
+                            .id(track.file)
+                            .contextMenu {
+                                Button("播放") { app.playTrack(track, inList: tracks, playlistID: playlistID) }
+                                Button("下一首播放") { app.playNextInsert(track) }
+                                Divider()
+                                Button(app.isFavorite(track) ? "取消喜欢" : "添加到我喜欢") {
+                                    app.toggleFavorite(track)
+                                }
+                                Menu("添加到歌单") {
+                                    ForEach(app.playlistsData.playlists) { pl in
+                                        Button(pl.name) { app.addTrack(track, toPlaylistID: pl.id) }
+                                    }
+                                }
+                                if let pid = playlistID {
+                                    Divider()
+                                    Button("从当前歌单移除", role: .destructive) {
+                                        app.removeTrack(track, fromPlaylistID: pid)
+                                    }
+                                }
                             }
                         }
-                        if let pid = playlistID {
-                            Divider()
-                            Button("从当前歌单移除", role: .destructive) {
-                                app.removeTrack(track, fromPlaylistID: pid)
+                        .onMove { src, dst in
+                            if allowReorder, let pid = playlistID {
+                                app.movePlaylistTracks(playlistID: pid, from: src, to: dst)
+                            }
+                        }
+                    }
+                    .listStyle(.inset(alternatesRowBackgrounds: true))
+                    .onChange(of: app.scrollTargetFile) { _, target in
+                        if let target {
+                            withAnimation {
+                                proxy.scrollTo(target, anchor: .center)
                             }
                         }
                     }
                 }
-                .listStyle(.inset(alternatesRowBackgrounds: true))
             }
         }
     }
@@ -262,35 +376,260 @@ struct TrackRowView: View {
     }
 }
 
-// MARK: - Search & Download View
+// MARK: - Albums Grid & Detail View
+
+struct AlbumsView: View {
+    @EnvironmentObject var app: AppState
+
+    private let columns = [GridItem(.adaptive(minimum: 145, maximum: 185), spacing: 16)]
+
+    var body: some View {
+        if let name = app.selectedAlbumName,
+           let album = app.albums.first(where: { $0.name == name }) {
+            VStack(spacing: 0) {
+                HStack(spacing: 12) {
+                    Button {
+                        app.selectedAlbumName = nil
+                    } label: {
+                        Label("返回专辑墙", systemImage: "chevron.left")
+                    }
+                    Spacer()
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 10)
+
+                TrackListView(
+                    title: "\(album.name) — \(album.artist)",
+                    tracks: album.tracks,
+                    playlistID: nil,
+                    showSearchAndSort: false,
+                    allowReorder: false
+                )
+            }
+        } else {
+            VStack(spacing: 0) {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("专辑").font(.title2.bold())
+                        Text("\(app.albums.count) 张专辑").font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+                Divider()
+
+                ScrollView {
+                    LazyVGrid(columns: columns, spacing: 18) {
+                        ForEach(app.albums) { album in
+                            VStack(alignment: .leading, spacing: 6) {
+                                ZStack {
+                                    RoundedRectangle(cornerRadius: 8).fill(.quaternary)
+                                    if let img = app.albumCovers[album.sampleCoverFile] {
+                                        Image(nsImage: img)
+                                            .resizable()
+                                            .aspectRatio(contentMode: .fill)
+                                    } else {
+                                        Image(systemName: "opticaldisc")
+                                            .font(.largeTitle)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                .frame(height: 145)
+                                .clipShape(RoundedRectangle(cornerRadius: 8))
+                                .onAppear {
+                                    app.loadAlbumCoverIfNeeded(file: album.sampleCoverFile)
+                                }
+
+                                Text(album.name)
+                                    .font(.subheadline.weight(.medium))
+                                    .lineLimit(1)
+                                Text("\(album.artist) · \(album.trackCount) 首")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                app.selectedAlbumName = album.name
+                            }
+                        }
+                    }
+                    .padding(16)
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Artists Split View
+
+struct ArtistsView: View {
+    @EnvironmentObject var app: AppState
+
+    var body: some View {
+        HSplitView {
+            VStack(alignment: .leading, spacing: 0) {
+                Text("歌手 (\(app.artists.count))")
+                    .font(.headline)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                Divider()
+                List(app.artists, selection: $app.selectedArtistName) { artist in
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(artist.name).lineLimit(1)
+                            Text("\(artist.albumCount) 专辑 · \(artist.trackCount) 首")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                    }
+                    .tag(artist.name)
+                }
+            }
+            .frame(minWidth: 210, idealWidth: 240, maxWidth: 300)
+
+            if let name = app.selectedArtistName ?? app.artists.first?.name,
+               let artist = app.artists.first(where: { $0.name == name }) {
+                TrackListView(
+                    title: artist.name,
+                    tracks: artist.tracks,
+                    playlistID: nil,
+                    showSearchAndSort: false,
+                    allowReorder: false
+                )
+            } else {
+                ContentUnavailableView("选择一位歌手查看曲目", systemImage: "person.2")
+            }
+        }
+    }
+}
+
+// MARK: - Play Queue Drawer
+
+struct QueueDrawerView: View {
+    @EnvironmentObject var app: AppState
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("播放队列 (\(app.queue.count))").font(.headline)
+                Spacer()
+                Button("清空") { app.clearQueue() }
+                    .controlSize(.small)
+                    .disabled(app.queue.isEmpty)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+
+            Divider()
+
+            if app.queue.isEmpty {
+                ContentUnavailableView("队列为空", systemImage: "list.bullet")
+            } else {
+                List {
+                    ForEach(Array(app.queue.enumerated()), id: \.offset) { idx, track in
+                        HStack(spacing: 8) {
+                            Image(systemName: idx == app.queueIndex ? (app.isPlaying ? "waveform" : "pause.fill") : "music.note")
+                                .font(.caption)
+                                .foregroundStyle(idx == app.queueIndex ? Color.accentColor : Color.secondary)
+                                .frame(width: 14)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(track.displayTitle)
+                                    .font(.callout)
+                                    .fontWeight(idx == app.queueIndex ? .semibold : .regular)
+                                    .foregroundStyle(idx == app.queueIndex ? Color.accentColor : Color.primary)
+                                    .lineLimit(1)
+                                Text(track.displayArtist)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            Spacer()
+                            Button {
+                                app.removeQueueItem(at: idx)
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .contentShape(Rectangle())
+                        .onTapGesture(count: 2) {
+                            app.playQueueItem(at: idx)
+                        }
+                    }
+                    .onMove { src, dst in
+                        app.moveQueueItems(from: src, to: dst)
+                    }
+                }
+                .listStyle(.inset)
+            }
+        }
+        .background(.background)
+    }
+}
+
+// MARK: - Search & Download View (Source Filters + Batch Download + Live Progress + Lossless Check)
 
 struct DownloadView: View {
     @EnvironmentObject var app: AppState
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 10) {
-                TextField("输入歌名或歌手在线搜索（按需调用 Python，平时 0 常驻）", text: $app.searchQuery)
-                    .textFieldStyle(.roundedBorder)
-                    .onSubmit { app.runOnlineSearch() }
-                TextField("子目录", text: $app.downloadSubdir)
-                    .textFieldStyle(.roundedBorder)
-                    .frame(width: 100)
-                    .help("保存到曲库下的子目录，默认「单曲」")
-                Button("搜索") { app.runOnlineSearch() }
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(app.isSearching || app.searchQuery.trimmingCharacters(in: .whitespaces).isEmpty)
+            VStack(spacing: 8) {
+                HStack(spacing: 10) {
+                    TextField("输入歌名或歌手在线搜索（按需调用 Python，平时 0 常驻）", text: $app.searchQuery)
+                        .textFieldStyle(.roundedBorder)
+                        .onSubmit { app.runOnlineSearch() }
+                    TextField("子目录", text: $app.downloadSubdir)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 96)
+                        .help("保存到曲库下的子目录，默认「单曲」")
+                    Button("搜索") { app.runOnlineSearch() }
+                        .keyboardShortcut(.defaultAction)
+                        .disabled(app.isSearching || app.searchQuery.trimmingCharacters(in: .whitespaces).isEmpty)
+                }
+
+                HStack(spacing: 8) {
+                    Text("音源:").font(.caption).foregroundStyle(.secondary)
+                    ForEach(DSPSettings.availableSources, id: \.id) { src in
+                        let selected = app.selectedSources.contains(src.id)
+                        Button(src.label) {
+                            app.toggleSource(src.id)
+                        }
+                        .controlSize(.small)
+                        .buttonStyle(.bordered)
+                        .tint(selected ? .accentColor : .secondary)
+                    }
+                    Spacer()
+                    Toggle("下载后自动查假无损", isOn: $app.verifyLosslessAfterDownload)
+                        .toggleStyle(.checkbox)
+                        .font(.caption)
+                }
             }
-            .padding(14)
+            .padding(12)
 
             Divider()
 
             HSplitView {
                 VStack(alignment: .leading, spacing: 0) {
-                    Text("搜索结果 (\(app.searchResults.count))")
-                        .font(.headline)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
+                    HStack {
+                        Text("搜索结果 (\(app.searchResults.count))").font(.headline)
+                        Spacer()
+                        if !app.selectedSearchIDs.isEmpty {
+                            Button("批量下载选中 (\(app.selectedSearchIDs.count))") {
+                                app.startBatchDownloadSelected()
+                            }
+                            .controlSize(.small)
+                            .buttonStyle(.borderedProminent)
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+
                     if app.isSearching {
                         ProgressView("正在多源搜索...")
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -298,7 +637,15 @@ struct DownloadView: View {
                         ContentUnavailableView("输入关键词搜索歌曲", systemImage: "magnifyingglass")
                     } else {
                         List(app.searchResults) { item in
-                            HStack {
+                            HStack(spacing: 8) {
+                                Button {
+                                    app.toggleSearchSelection(item.id)
+                                } label: {
+                                    Image(systemName: app.selectedSearchIDs.contains(item.id) ? "checkmark.square.fill" : "square")
+                                        .foregroundStyle(app.selectedSearchIDs.contains(item.id) ? Color.accentColor : Color.secondary)
+                                }
+                                .buttonStyle(.plain)
+
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(item.title).lineLimit(1)
                                     Text("\(item.artist) · \(item.album)")
@@ -321,7 +668,7 @@ struct DownloadView: View {
                         }
                     }
                 }
-                .frame(minWidth: 380)
+                .frame(minWidth: 400)
 
                 VStack(alignment: .leading, spacing: 0) {
                     Text("下载任务 (\(app.downloadJobs.count))")
@@ -332,33 +679,49 @@ struct DownloadView: View {
                         ContentUnavailableView("暂无下载任务", systemImage: "arrow.down.circle")
                     } else {
                         List(app.downloadJobs) { job in
-                            HStack {
-                                VStack(alignment: .leading, spacing: 2) {
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack {
                                     Text(job.title).lineLimit(1)
-                                    Text("\(job.artist) · \(job.source)")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
+                                    Spacer()
+                                    Text(job.source).font(.caption2).foregroundStyle(.secondary)
                                 }
-                                Spacer()
                                 switch job.status {
-                                case .downloading:
-                                    ProgressView().controlSize(.small)
-                                case .done(let fname):
-                                    Label(fname, systemImage: "checkmark.circle.fill")
-                                        .font(.caption)
-                                        .foregroundStyle(.green)
-                                        .lineLimit(1)
+                                case .downloading(let pct):
+                                    HStack(spacing: 6) {
+                                        ProgressView(value: Double(pct), total: 100)
+                                        Text("\(pct)%").font(.caption2.monospacedDigit()).frame(width: 32, alignment: .trailing)
+                                    }
+                                case .verifying:
+                                    HStack(spacing: 6) {
+                                        ProgressView().controlSize(.mini)
+                                        Text("频谱复核无损中...").font(.caption2).foregroundStyle(.secondary)
+                                    }
+                                case .done(let fname, let verdict):
+                                    HStack(spacing: 6) {
+                                        Label(fname, systemImage: "checkmark.circle.fill")
+                                            .font(.caption2)
+                                            .foregroundStyle(.green)
+                                            .lineLimit(1)
+                                        if let v = verdict, !v.isEmpty {
+                                            Text(v.contains("fake") || v.contains("suspect") ? "疑似假无损" : "真无损")
+                                                .font(.caption2)
+                                                .padding(.horizontal, 5)
+                                                .padding(.vertical, 1)
+                                                .background((v.contains("fake") || v.contains("suspect") ? Color.orange : Color.green).opacity(0.2), in: Capsule())
+                                        }
+                                    }
                                 case .failed(let err):
                                     Text(err)
-                                        .font(.caption)
+                                        .font(.caption2)
                                         .foregroundStyle(.red)
                                         .lineLimit(2)
                                 }
                             }
+                            .padding(.vertical, 2)
                         }
                     }
                 }
-                .frame(minWidth: 240, idealWidth: 280)
+                .frame(minWidth: 260, idealWidth: 300)
             }
         }
     }
@@ -371,7 +734,7 @@ struct DSPSettingsView: View {
 
     var body: some View {
         Form {
-            Section("CoreAudio 输出设备与采样率") {
+            Section("CoreAudio 输出设备、采样率与缓冲") {
                 HStack {
                     Picker("输出设备", selection: $app.dsp.deviceName) {
                         Text("跟随系统默认").tag("")
@@ -383,6 +746,9 @@ struct DSPSettingsView: View {
 
                     Button("刷新设备") { app.refreshAudioDevices() }
                 }
+
+                Toggle("无缝播放（Gapless 提前预解码下一首）", isOn: $app.dsp.gaplessEnabled)
+                    .onChange(of: app.dsp.gaplessEnabled) { _, _ in app.applyLiveDSP() }
 
                 Toggle("自动切换设备采样率（Bit-Perfect）", isOn: $app.dsp.autoSwitchRate)
                     .onChange(of: app.dsp.autoSwitchRate) { _, _ in app.applyDeviceOrRateChange() }
@@ -402,10 +768,17 @@ struct DSPSettingsView: View {
                     }
                     .onChange(of: app.dsp.targetSampleRate) { _, _ in app.applyDeviceOrRateChange() }
                 }
+
+                Picker("输出缓冲大小 (buffer_ms)", selection: $app.dsp.bufferMs) {
+                    ForEach(DSPSettings.bufferMsOptions, id: \.self) { ms in
+                        Text("\(ms) ms" + (ms <= 100 ? "（低延迟）" : "")).tag(ms)
+                    }
+                }
+                .onChange(of: app.dsp.bufferMs) { _, _ in app.applyDeviceOrRateChange() }
             }
 
             Section("响度与耳机安全保护") {
-                Picker("ReplayGain 响度均衡", selection: $app.dsp.replaygainMode) {
+                Picker("ReplayGain 响度均衡（含 Opus R128）", selection: $app.dsp.replaygainMode) {
                     ForEach(ReplayGainMode.allCases, id: \.rawValue) { m in
                         Text(m.label).tag(m.rawValue)
                     }
@@ -489,8 +862,8 @@ struct PlayerBarView: View {
     @EnvironmentObject var app: AppState
 
     var body: some View {
-        HStack(spacing: 16) {
-            // Left: Cover & Track Info
+        HStack(spacing: 14) {
+            // Left: Cover & Track Info (clickable to locate current track)
             HStack(spacing: 10) {
                 Group {
                     if let img = app.currentCover {
@@ -518,6 +891,9 @@ struct PlayerBarView: View {
                 }
             }
             .frame(width: 250, alignment: .leading)
+            .contentShape(Rectangle())
+            .onTapGesture { app.locateCurrentTrack() }
+            .help("点击定位当前播放歌曲")
 
             // Center: Controls & Seek Bar
             VStack(spacing: 4) {
@@ -553,6 +929,15 @@ struct PlayerBarView: View {
                     }
                     .buttonStyle(.plain)
                     .help("DSP 设置")
+
+                    Button {
+                        app.showQueueDrawer.toggle()
+                    } label: {
+                        Image(systemName: "list.bullet.indent")
+                            .foregroundStyle(app.showQueueDrawer ? Color.accentColor : Color.primary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("显示/隐藏播放队列")
                 }
 
                 HStack(spacing: 8) {
