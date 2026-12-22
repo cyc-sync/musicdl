@@ -36,6 +36,7 @@ final class AudioEngine {
     private var finishedNotified: Bool = false
 
     private var hoggedDeviceID: AudioDeviceID = AudioDeviceID(kAudioObjectUnknown)
+    private let projectRoot: URL
     private var pythonExecutable: URL
 
     private let bufferCount = 3
@@ -43,6 +44,7 @@ final class AudioEngine {
     private var timer: DispatchSourceTimer?
 
     init(projectRoot: URL) {
+        self.projectRoot = projectRoot
         let venvPy = projectRoot.appendingPathComponent(".venv/bin/python")
         if FileManager.default.isExecutableFile(atPath: venvPy.path) {
             self.pythonExecutable = venvPy
@@ -181,14 +183,16 @@ final class AudioEngine {
             return
         }
 
-        // Route to selected output device if specified
+        // Route to selected output device if specified (retain CFString across C call!)
         if let dev = targetDev {
-            var uidCF: Unmanaged<CFString>? = Unmanaged.passUnretained(dev.uid as CFString)
+            let cfUID: CFString = dev.uid as CFString
+            var uidRef = Unmanaged.passRetained(cfUID)
+            defer { uidRef.release() }
             _ = AudioQueueSetProperty(
                 q,
                 kAudioQueueProperty_CurrentDevice,
-                &uidCF,
-                UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+                &uidRef,
+                UInt32(MemoryLayout<Unmanaged<CFString>>.size)
             )
         }
 
@@ -399,6 +403,10 @@ final class AudioEngine {
     private func startPCMPipe(url: URL, sampleRate: Int, seekSeconds: Double) -> Bool {
         let proc = Process()
         proc.executableURL = pythonExecutable
+        proc.currentDirectoryURL = projectRoot
+        var env = ProcessInfo.processInfo.environment
+        env["PYTHONPATH"] = projectRoot.path
+        proc.environment = env
         proc.arguments = [
             "-m", "musicdl_tool.native_bridge",
             "decode-pcm", url.path,

@@ -241,12 +241,16 @@ final class LibraryStore {
                 // Picture block: 4B type + 4B mimeLen + mime + 4B descLen + desc + 16B dims + 4B dataLen + data
                 var offset = 4
                 guard offset + 4 <= block.count else { return nil }
-                let mimeLen = readU32BE(block, offset); offset += 4 + mimeLen
+                let mimeLen = readU32BE(block, offset)
+                guard mimeLen >= 0, offset + 4 + mimeLen <= block.count else { return nil }
+                offset += 4 + mimeLen
                 guard offset + 4 <= block.count else { return nil }
-                let descLen = readU32BE(block, offset); offset += 4 + descLen + 16
+                let descLen = readU32BE(block, offset)
+                guard descLen >= 0, offset + 4 + descLen + 16 <= block.count else { return nil }
+                offset += 4 + descLen + 16
                 guard offset + 4 <= block.count else { return nil }
                 let imgLen = readU32BE(block, offset); offset += 4
-                guard imgLen > 0 && offset + imgLen <= block.count else { return nil }
+                guard imgLen > 0, offset + imgLen <= block.count else { return nil }
                 return block.subdata(in: offset..<(offset + imgLen))
             } else {
                 guard let cur = try? fh.offset() else { return nil }
