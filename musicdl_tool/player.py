@@ -42,33 +42,12 @@ _PREBUFFER_CHUNKS = 8
 _PCM_QUEUE_MAXSIZE = 64
 _OUTPUT_BLOCKSIZE = 2048
 
-def _apply_gain_ramp(chunk: np.ndarray, start_gain: float, target_gain: float, step: float,) -> tuple[np.ndarray, float]:
-    n = int(chunk.shape[0]) if chunk.ndim >= 1 else 0
-    if n == 0: return chunk, float(start_gain)
-    sg = float(start_gain)
-    tg = float(target_gain)
-    diff = tg - sg
-    if abs(diff) <= 1e-6:
-        if tg <= 0.0: return np.zeros_like(chunk, dtype=np.float32), 0.0
-        if abs(tg - 1.0) <= 1e-6: return np.ascontiguousarray(chunk, dtype=np.float32), 1.0
-        return np.ascontiguousarray(chunk * np.float32(tg), dtype=np.float32), tg
-    eff_step = max(float(step), 1e-6)
-    steps_needed = max(1, int(math.ceil(abs(diff) / eff_step)))
-    if steps_needed <= n:
-        end_gain = tg
-        ramp = np.linspace(sg + math.copysign(eff_step, diff), tg, steps_needed, dtype=np.float32)
-        if steps_needed < n:
-            out = np.empty_like(chunk, dtype=np.float32)
-            out[:steps_needed] = chunk[:steps_needed] * ramp[:, None]
-            if tg <= 0.0: out[steps_needed:] = 0.0
-            elif abs(tg - 1.0) <= 1e-6: out[steps_needed:] = chunk[steps_needed:]
-            else: out[steps_needed:] = chunk[steps_needed:] * np.float32(tg)
-            return out, end_gain
-        return np.ascontiguousarray(chunk * ramp[:, None], dtype=np.float32), end_gain
-    end_gain = sg + math.copysign(eff_step * n, diff)
-    if (diff > 0 and end_gain > tg) or (diff < 0 and end_gain < tg): end_gain = tg
-    ramp = np.linspace(sg + math.copysign(eff_step, diff), end_gain, n, dtype=np.float32)
-    return np.ascontiguousarray(chunk * ramp[:, None], dtype=np.float32), float(end_gain)
+def _apply_gain_ramp(chunk: np.ndarray, start_gain: float, target_gain: float, step: float) -> tuple[np.ndarray, float]:
+    if chunk.ndim < 1 or chunk.shape[0] == 0:
+        return chunk, float(start_gain)
+    out = np.empty(chunk.shape, dtype=np.float32)
+    end_gain = _apply_gain_ramp_into(chunk, out, start_gain, target_gain, step)
+    return out, end_gain
 
 def _apply_gain_ramp_into(src: np.ndarray, dst: np.ndarray, start_gain: float, target_gain: float, step: float,) -> float:
     n = int(src.shape[0]) if src.ndim >= 1 else 0
@@ -1106,35 +1085,43 @@ class AudioPlayer:
                         return True
                     except queue.Full: continue
                 return False
-            decoder_iter = _iter_decoded_frames(container, audio_stream)
-            prebuffered = 0
-            first_track_eof = False
-            decoded_samples_fallback = 0
-            while not stop_ev.is_set() and prebuffered < _PREBUFFER_CHUNKS:
-                try:
-                    frame = next(decoder_iter)
-                except StopIteration:
-                    first_track_eof = True
-                    break
-                if use_skip and seek_target > 0:
-                    frame_rate = float(frame.sample_rate or src_rate)
-                    frame_dur = (frame.samples / frame_rate) if frame.samples else 0.0
-                    if frame.pts is not None and frame.time_base:
-                        pts_sec = float(frame.pts * frame.time_base)
-                    else:
-                        pts_sec = decoded_samples_fallback / frame_rate if frame_rate > 0 else 0.0
-                    decoded_samples_fallback += int(frame.samples or 0)
-                    if pts_sec + frame_dur < seek_target: continue
-                    use_skip = False
-                frame.pts = None
-                resampled = resampler.resample(frame)
-                if not resampled: continue
-                for rframe in resampled:
+
+            def _emit_rframes(rframes: Any) -> int:
+                emitted = 0
+                for rframe in rframes or ():
                     arr = _frame_to_stereo_float32(rframe)
+                    if arr.size == 0: continue
+                    if eq_graph is not None and eq_graph.is_active: arr = eq_graph.process(arr)
+                    if rg_linear is not None and arr.size > 0: arr = apply_gain_soft_clip(arr, rg_linear)
                     if arr.size > 0:
-                        if eq_graph is not None and eq_graph.is_active: arr = eq_graph.process(arr)
-                        if rg_linear is not None and arr.size > 0: arr = apply_gain_soft_clip(arr, rg_linear)
-                        if arr.size > 0 and _put_chunk(arr): prebuffered += 1
+                        if not _put_chunk(arr): return -1
+                        emitted += 1
+                return emitted
+
+            def _pump_decoded(max_chunks: int | None = None) -> bool:
+                nonlocal use_skip, decoded_samples_fallback
+                pushed = 0
+                while not stop_ev.is_set() and (max_chunks is None or pushed < max_chunks):
+                    try:
+                        frame = next(decoder_iter)
+                    except StopIteration:
+                        return True
+                    if use_skip and seek_target > 0:
+                        fr = float(frame.sample_rate or src_rate)
+                        fdur = (frame.samples / fr) if frame.samples else 0.0
+                        pts_sec = float(frame.pts * frame.time_base) if (frame.pts is not None and frame.time_base) else (decoded_samples_fallback / fr if fr > 0 else 0.0)
+                        decoded_samples_fallback += int(frame.samples or 0)
+                        if pts_sec + fdur < seek_target: continue
+                        use_skip = False
+                    frame.pts = None
+                    n_out = _emit_rframes(resampler.resample(frame))
+                    if n_out < 0: return False
+                    pushed += n_out
+                return False
+
+            decoder_iter = _iter_decoded_frames(container, audio_stream)
+            decoded_samples_fallback = 0
+            first_track_eof = _pump_decoded(_PREBUFFER_CHUNKS)
             if stop_ev.is_set(): return
             with self._lock:
                 if gen != self._gen: return
@@ -1146,19 +1133,17 @@ class AudioPlayer:
                 self._close_output_stream()
                 _refresh_portaudio()
                 device_index, device_info = _resolve_device_index(None, allow_refresh=False)
-                if device_index is None:
-                    raise
+                if device_index is None: raise
                 active_dev_name = device_info["name"] if device_info else None
                 exclusive_dev = active_dev_name if cfg.get("exclusive_mode", False) else None
                 actual_rate = _pick_supported_samplerate(device_index, device_info, desired_rate)
                 if actual_rate != old_actual_rate:
                     if resampler is not None: resampler.close()
                     if eq_graph is not None: eq_graph.close()
-                    eq_graph = (EqualizerGraph(actual_rate, cfg.get("eq_gains") or [0.0] * 10, float(cfg.get("eq_preamp_db") or 0.0),) if cfg.get("eq_enabled", False) else None)
+                    eq_graph = (EqualizerGraph(actual_rate, cfg.get("eq_gains") or [0.0] * 10, float(cfg.get("eq_preamp_db") or 0.0)) if cfg.get("eq_enabled", False) else None)
                     rg_linear = db_to_linear(rg_db) if rg_db is not None else None
                     dsp_active = bool((eq_graph is not None and eq_graph.is_active) or rg_db is not None)
                     vol_unity = (not cfg.get("muted")) and (abs(float(cfg.get("volume", 1.0)) - 1.0) <= 1e-6)
-                    bit_perfect = ((not cfg.get("resample_enabled")) and (actual_rate == src_rate) and (not is_dsf) and (not dsp_active) and (bool(exclusive_dev) or vol_unity))
                     resampler = HighQualityResampler(format="flt", layout="stereo", rate=actual_rate)
                     while not pcm_queue.empty():
                         try: pcm_queue.get_nowait()
@@ -1168,44 +1153,18 @@ class AudioPlayer:
                     container = av.open(str(resolved))
                     audio_stream = next((s for s in container.streams if s.type == "audio"), None)
                     if audio_stream is None: raise RuntimeError("no audio stream")
-                    retry_seek = orig_seek_sec
-                    if retry_seek > 0:
-                        if use_skip:
-                            seek_target = retry_seek
+                    if orig_seek_sec > 0:
+                        if use_skip: seek_target = orig_seek_sec
                         else:
                             try:
-                                container.seek(int(retry_seek * av.time_base))
+                                container.seek(int(orig_seek_sec * av.time_base))
                                 seek_target = 0.0
                             except Exception:
-                                seek_target = retry_seek
-                                use_skip = True
+                                seek_target, use_skip = orig_seek_sec, True
                     decoder_iter = _iter_decoded_frames(container, audio_stream)
-                    prebuffered = 0
                     decoded_samples_fallback = 0
-                    while not stop_ev.is_set() and prebuffered < _PREBUFFER_CHUNKS:
-                        try: frame = next(decoder_iter)
-                        except StopIteration: break
-                        if use_skip and seek_target > 0:
-                            frame_rate = float(frame.sample_rate or src_rate)
-                            frame_dur = (frame.samples / frame_rate) if frame.samples else 0.0
-                            if frame.pts is not None and frame.time_base:
-                                pts_sec = float(frame.pts * frame.time_base)
-                            else:
-                                pts_sec = decoded_samples_fallback / frame_rate if frame_rate > 0 else 0.0
-                            decoded_samples_fallback += int(frame.samples or 0)
-                            if pts_sec + frame_dur < seek_target: continue
-                            use_skip = False
-                        frame.pts = None
-                        resampled = resampler.resample(frame)
-                        if not resampled: continue
-                        for rframe in resampled:
-                            arr = _frame_to_stereo_float32(rframe)
-                            if arr.size > 0:
-                                if eq_graph is not None and eq_graph.is_active: arr = eq_graph.process(arr)
-                                if rg_linear is not None and arr.size > 0: arr = apply_gain_soft_clip(arr, rg_linear)
-                                if arr.size > 0 and _put_chunk(arr): prebuffered += 1
-                else:
-                    bit_perfect = ((not cfg.get("resample_enabled")) and (actual_rate == src_rate) and (not is_dsf) and (not dsp_active) and (bool(exclusive_dev) or vol_unity))
+                    first_track_eof = _pump_decoded(_PREBUFFER_CHUNKS)
+                bit_perfect = ((not cfg.get("resample_enabled")) and (actual_rate == src_rate) and (not is_dsf) and (not dsp_active) and (bool(exclusive_dev) or vol_unity))
                 self._ensure_output_stream(device_index, actual_rate, buffer_ms, exclusive_dev)
             with self._stream_lock: hog_active = self._hog_acquired_dev is not None
             with self._lock:
@@ -1219,16 +1178,9 @@ class AudioPlayer:
                 self._active_replaygain_db = rg_db
                 self._bit_perfect = bit_perfect
                 self._signal_path = self._build_signal_path(
-                    resolved,
-                    src_rate,
-                    self._source_bits,
-                    actual_rate,
-                    active_dev_name,
-                    bit_perfect,
-                    is_dsf,
-                    exclusive_mode=hog_active,
-                    eq_enabled=bool(eq_graph is not None and eq_graph.is_active),
-                    replaygain_db=rg_db,
+                    resolved, src_rate, self._source_bits, actual_rate, active_dev_name,
+                    bit_perfect, is_dsf, exclusive_mode=hog_active,
+                    eq_enabled=bool(eq_graph is not None and eq_graph.is_active), replaygain_db=rg_db,
                 )
                 self._feeder_gen = gen
                 self._feeder_queue = pcm_queue
@@ -1239,37 +1191,10 @@ class AudioPlayer:
             self._emit_event("playback_ready", ready_snap)
             while not stop_ev.is_set():
                 if not first_track_eof:
-                    for frame in decoder_iter:
-                        if stop_ev.is_set(): break
-                        if use_skip and seek_target > 0:
-                            frame_rate = float(frame.sample_rate or src_rate)
-                            frame_dur = (frame.samples / frame_rate) if frame.samples else 0.0
-                            if frame.pts is not None and frame.time_base:
-                                pts_sec = float(frame.pts * frame.time_base)
-                            else:
-                                pts_sec = decoded_samples_fallback / frame_rate if frame_rate > 0 else 0.0
-                            decoded_samples_fallback += int(frame.samples or 0)
-                            if pts_sec + frame_dur < seek_target: continue
-                            use_skip = False
-                        frame.pts = None
-                        resampled = resampler.resample(frame)
-                        if not resampled: continue
-                        for rframe in resampled:
-                            arr = _frame_to_stereo_float32(rframe)
-                            if arr.size > 0:
-                                if eq_graph is not None and eq_graph.is_active: arr = eq_graph.process(arr)
-                                if rg_linear is not None and arr.size > 0: arr = apply_gain_soft_clip(arr, rg_linear)
-                                if arr.size > 0 and not _put_chunk(arr): break
+                    _pump_decoded(None)
                 first_track_eof = False
                 if stop_ev.is_set(): break
-                flushed = resampler.resample(None)
-                if flushed:
-                    for rframe in flushed:
-                        arr = _frame_to_stereo_float32(rframe)
-                        if arr.size > 0:
-                            if eq_graph is not None and eq_graph.is_active: arr = eq_graph.process(arr)
-                            if rg_linear is not None and arr.size > 0: arr = apply_gain_soft_clip(arr, rg_linear)
-                            if arr.size > 0 and not _put_chunk(arr): break
+                _emit_rframes(resampler.resample(None))
                 if stop_ev.is_set(): break
                 chained = False
                 with self._lock: stop_after_track = self._sleep_after_track
@@ -1393,81 +1318,50 @@ class AudioPlayer:
             if still_current: self._advance_after_eof(gen)
 
     def _advance_after_eof(self, gen: int) -> None:
+        def _stop_here(error: str | None = None, reset_pos: bool = True) -> None:
+            snap: dict[str, Any] | None = None
+            with self._lock:
+                if gen == self._gen:
+                    self._status = "stopped"
+                    if error is not None: self._error = error
+                    if reset_pos: self._last_position = 0.0; self._played_frames = 0
+                    snap = self._snapshot_locked()
+            if snap is not None:
+                self._close_output_stream()
+                self._emit_event("state_changed", snap)
+
         with self._lock:
             if gen != self._gen: return
-            if self._sleep_after_track:
-                self._sleep_after_track = False
-                self._status = "stopped"
-                self._last_position = 0.0
-                self._played_frames = 0
-                snap = self._snapshot_locked()
-            else:
-                snap = None
-            mode = self._config["play_mode"]
-            q_len = len(self._queue)
-            idx = self._queue_index
-            cur_file = self._current_file
-        if snap is not None:
-            self._close_output_stream()
-            self._emit_event("state_changed", snap)
-            return
+            sleep_stop = self._sleep_after_track
+            if sleep_stop: self._sleep_after_track = False
+            mode, q_len, idx, cur_file = self._config["play_mode"], len(self._queue), self._queue_index, self._current_file
+        if sleep_stop:
+            return _stop_here()
         if mode == "repeat_one" and cur_file:
             try:
                 resolved, rel = self._resolve_file(cur_file)
                 self._start_generation(resolved, rel, start_sec=0.0, auto_play=True)
             except Exception as exc:
                 with self._lock:
-                    self._status = "stopped"
-                    self._error = str(exc)
+                    self._status, self._error = "stopped", str(exc)
             return
         if q_len == 0:
-            stopped_here = False
-            stop_snap: dict[str, Any] | None = None
-            with self._lock:
-                if gen == self._gen:
-                    self._status = "stopped"
-                    self._last_position = 0.0
-                    self._played_frames = 0
-                    stopped_here = True
-                    stop_snap = self._snapshot_locked()
-            if stopped_here:
-                self._close_output_stream()
-                self._emit_event("state_changed", stop_snap)
-            return
+            return _stop_here()
         next_idx: int | None = None
         if mode == "shuffle":
-            if q_len == 1: next_idx = 0
+            if q_len == 1:
+                next_idx = 0
             else:
-                with self._lock: next_idx = self._pick_shuffle_next_locked(q_len, idx)
+                with self._lock:
+                    next_idx = self._pick_shuffle_next_locked(q_len, idx)
         elif mode == "repeat_all": next_idx = (idx + 1) % q_len
-        else:  # order
-            if idx + 1 < q_len: next_idx = idx + 1
+        elif idx + 1 < q_len: next_idx = idx + 1
         if next_idx is None:
-            stopped_here = False
-            stop_snap: dict[str, Any] | None = None
-            with self._lock:
-                if gen == self._gen:
-                    self._status = "stopped"
-                    self._last_position = 0.0
-                    self._played_frames = 0
-                    stopped_here = True
-                    stop_snap = self._snapshot_locked()
-            if stopped_here:
-                self._close_output_stream()
-                self._emit_event("state_changed", stop_snap)
-            return
+            return _stop_here()
         try:
             self._play_queue_index(next_idx, push_history=(mode == "shuffle"))
         except Exception as exc:
-            err_snap: dict[str, Any] | None = None
-            with self._lock:
-                if gen == self._gen:
-                    self._status = "stopped"
-                    self._error = str(exc)
-                    err_snap = self._snapshot_locked()
-            if err_snap is not None:
-                self._close_output_stream()
-                self._emit_event("state_changed", err_snap)
+            _stop_here(error=str(exc), reset_pos=False)
 
     def _play_queue_index(self, target_idx: int, push_history: bool = False) -> dict[str, Any]:
         with self._lock:
