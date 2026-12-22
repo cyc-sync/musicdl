@@ -115,16 +115,19 @@ def _cmd_download(args: argparse.Namespace) -> int:
 
     music_dir = Path(args.music_dir or DEFAULT_MUSIC_DIR)
     try:
-        from .library_db import LibraryDB
+        from .library_db import LibraryIndex
         if music_dir.exists():
-            db = LibraryDB()
-            db.sync_directory(music_dir)
-            if verdict:
-                try:
-                    rel = str(saved.relative_to(music_dir)).replace("\\", "/")
-                    db.update_lossless_verdict(rel, str(verdict), cutoff_hz)
-                except Exception:
-                    pass
+            db = LibraryIndex(music_dir=music_dir)
+            try:
+                db.sync()
+                if verdict:
+                    try:
+                        rel = str(saved.relative_to(music_dir)).replace("\\", "/")
+                        db.update_lossless_verdict(rel, str(verdict), cutoff_hz)
+                    except Exception:
+                        pass
+            finally:
+                db.close()
     except Exception:
         pass
 
@@ -139,10 +142,14 @@ def _cmd_download(args: argparse.Namespace) -> int:
 
 
 def _cmd_sync_library(args: argparse.Namespace) -> int:
-    from .library_db import LibraryDB
+    from .library_db import LibraryIndex
 
     music_dir = Path(args.music_dir or DEFAULT_MUSIC_DIR)
-    stats = LibraryDB().sync_directory(music_dir, force=args.force)
+    db = LibraryIndex(music_dir=music_dir)
+    try:
+        stats = db.sync(force_full=bool(args.force))
+    finally:
+        db.close()
     _emit({"ok": True, "stats": stats})
     return 0
 
