@@ -27,9 +27,8 @@ from mutagen.mp4 import MP4, MP4Cover
 from mutagen.oggvorbis import OggVorbis
 
 from . import coreaudio
-from .client import PROJECT_ROOT
 from .dsp import (VALID_REPLAYGAIN_MODES, EqualizerGraph, HighQualityResampler, apply_gain_soft_clip, db_to_linear, read_replaygain_db,)
-from .storage_utils import atomic_write_json
+from .storage_utils import PROJECT_ROOT, atomic_write_json
 from .tags import AUDIO_EXTS, read_tags
 
 DEFAULT_PLAYER_STATE_PATH = PROJECT_ROOT / "data" / "player_state.json"
@@ -40,7 +39,7 @@ _EOF_SENTINEL = object()
 _DISPATCH_STOP = object()
 _FADE_MS = 12.0
 _PREBUFFER_CHUNKS = 8
-_PCM_QUEUE_MAXSIZE = 256
+_PCM_QUEUE_MAXSIZE = 64
 _OUTPUT_BLOCKSIZE = 2048
 
 def _apply_gain_ramp(chunk: np.ndarray, start_gain: float, target_gain: float, step: float,) -> tuple[np.ndarray, float]:

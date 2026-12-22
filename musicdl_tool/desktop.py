@@ -7,10 +7,8 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import Callable
 
-from .client import PROJECT_ROOT
-from .fake_lossless import DEFAULT_MUSIC_DIR
 from .menubar import MacOSMenuBarController
-from .storage_utils import is_music_volume_available
+from .storage_utils import DEFAULT_MUSIC_DIR, PROJECT_ROOT, is_music_volume_available
 from .web import DEFAULT_HOST, DEFAULT_PORT, _WebAppState, _load_ui_state, _local_ui_url, _make_handler, _MusicDLHTTPServer
 
 def _show_existing_window(url: str) -> None:
@@ -136,11 +134,45 @@ def run_desktop_app(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT, music_di
     url = _local_ui_url(host, state.server_port)
     window_ref: list[object | None] = [None]
     allow_close = [False]
+    web_unloaded = [False]
+    unload_timer_ref: list[threading.Timer | None] = [None]
+    unload_lock = threading.Lock()
+
+    def _cancel_unload_timer() -> None:
+        with unload_lock:
+            t = unload_timer_ref[0]
+            unload_timer_ref[0] = None
+        if t is not None:
+            try:
+                t.cancel()
+            except Exception:
+                pass
+
+    def _schedule_webview_unload(delay_sec: float = 15.0) -> None:
+        _cancel_unload_timer()
+        def _unload() -> None:
+            win = window_ref[0]
+            if win is None or allow_close[0]:
+                return
+            try:
+                win.load_url("about:blank")
+                web_unloaded[0] = True
+            except Exception:
+                pass
+        t = threading.Timer(delay_sec, _unload)
+        t.daemon = True
+        with unload_lock:
+            unload_timer_ref[0] = t
+        t.start()
 
     def _show_window() -> None:
+        _cancel_unload_timer()
         win = window_ref[0]
         if win is not None:
             try:
+                if web_unloaded[0]:
+                    web_unloaded[0] = False
+                    win.load_url(url)
                 if getattr(win, "state", "") == "minimized": win.restore()
                 win.show()
             except Exception: pass
@@ -152,6 +184,7 @@ def run_desktop_app(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT, music_di
     cleanup_done = [False]
     _cleanup_lock = threading.Lock()
     def _graceful_cleanup() -> None:
+        _cancel_unload_timer()
         with _cleanup_lock:
             if cleanup_done[0]: return
             cleanup_done[0] = True
@@ -206,12 +239,13 @@ def run_desktop_app(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT, music_di
         win = webview.create_window(title="MusicDL Studio", url=url, width=1360, height=860, min_size=(960, 640), background_color=window_bg,)
         window_ref[0] = win
 
-        # 关闭窗口 = 只隐藏窗口，进程继续（音乐继续播，Dock 图标常驻）
+        # 关闭窗口 = 隐藏窗口并在空闲后卸载 WebView 页面（释放 DOM/JS/SSE 内存，音乐继续播，Dock 图标常驻）
         # 真正退出请用：右键程序坞图标 → 退出，或 Cmd+Q，或菜单栏 ♪ → 退出
         def _on_closing() -> bool:
             if allow_close[0]: return True  # 真正退出时放行
             try:
                 win.hide()
+                _schedule_webview_unload(15.0)
                 return False
             except Exception:
                 try: state.player.save_playback_state()

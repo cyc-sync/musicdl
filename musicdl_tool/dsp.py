@@ -44,58 +44,39 @@ def _lookup_tag(tags: Any, key: str) -> Any:
     except Exception: return None
     return None
 
-def read_replaygain_db(path: Path | str, mode: str = "track") -> float | None:
-    if mode not in ("track", "album"): return None
-    try:
-        audio = MutagenFile(str(path))
-    except Exception: return None
-    if audio is None or not audio.tags: return None
-    tags = audio.tags
-    if mode == "album":
-        album_keys = ["replaygain_album_gain", "txxx:replaygain_album_gain", "----:com.apple.itunes:replaygain_album_gain",]
-        for key in album_keys:
-            raw = _lookup_tag(tags, key)
-            if raw is not None:
-                val = _parse_db(raw)
-                if val is not None: return val
-        raw = _lookup_tag(tags, "r128_album_gain")
-        if raw is not None:
-            try:
-                rv = raw[0] if isinstance(raw, (list, tuple)) and raw else raw
-                int_val = int(rv) if not isinstance(rv, (int, float)) else int(rv)
-                val = max(-24.0, min(12.0, int_val / 256.0))
-                return val
-            except Exception: pass
-        track_keys = ["replaygain_track_gain", "txxx:replaygain_track_gain", "----:com.apple.itunes:replaygain_track_gain",]
-        for key in track_keys:
-            raw = _lookup_tag(tags, key)
-            if raw is not None:
-                val = _parse_db(raw)
-                if val is not None: return val
-        raw = _lookup_tag(tags, "r128_track_gain")
-        if raw is not None:
-            try:
-                rv = raw[0] if isinstance(raw, (list, tuple)) and raw else raw
-                int_val = int(rv) if not isinstance(rv, (int, float)) else int(rv)
-                val = max(-24.0, min(12.0, int_val / 256.0))
-                return val
-            except Exception: pass
-        return None
-    track_keys = ["replaygain_track_gain", "txxx:replaygain_track_gain", "----:com.apple.itunes:replaygain_track_gain",]
-    for key in track_keys:
+def _read_rg_keys(tags: Any, keys: tuple[str, ...], r128_key: str) -> float | None:
+    for key in keys:
         raw = _lookup_tag(tags, key)
         if raw is not None:
             val = _parse_db(raw)
-            if val is not None: return val
-    raw = _lookup_tag(tags, "r128_track_gain")
+            if val is not None:
+                return val
+    raw = _lookup_tag(tags, r128_key)
     if raw is not None:
         try:
             rv = raw[0] if isinstance(raw, (list, tuple)) and raw else raw
-            int_val = int(rv) if not isinstance(rv, (int, float)) else int(rv)
-            val = max(-24.0, min(12.0, int_val / 256.0))
-            return val
-        except Exception: pass
+            return max(-24.0, min(12.0, int(rv) / 256.0))
+        except Exception:
+            pass
     return None
+
+_ALBUM_RG_KEYS = ("replaygain_album_gain", "txxx:replaygain_album_gain", "----:com.apple.itunes:replaygain_album_gain")
+_TRACK_RG_KEYS = ("replaygain_track_gain", "txxx:replaygain_track_gain", "----:com.apple.itunes:replaygain_track_gain")
+
+def read_replaygain_db(path: Path | str, mode: str = "track") -> float | None:
+    if mode not in ("track", "album"):
+        return None
+    try:
+        audio = MutagenFile(str(path))
+    except Exception:
+        return None
+    if audio is None or not audio.tags:
+        return None
+    if mode == "album":
+        val = _read_rg_keys(audio.tags, _ALBUM_RG_KEYS, "r128_album_gain")
+        if val is not None:
+            return val
+    return _read_rg_keys(audio.tags, _TRACK_RG_KEYS, "r128_track_gain")
 
 def db_to_linear(db: float) -> float:
     return float(10.0 ** (float(db) / 20.0))
@@ -112,112 +93,115 @@ def apply_gain_soft_clip(chunk: np.ndarray, linear_gain: float) -> np.ndarray:
     return np.ascontiguousarray(x, dtype=np.float32)
 
 def compute_replaygain_ebur128(path: Path | str) -> dict[str, float] | None:
-    """Compute ReplayGain using ITU-R BS.1770-4 with K-weighting."""
+    """Compute ReplayGain using ITU-R BS.1770-4 K-weighting via native C libavfilter biquads."""
     import math
     target_sr = 48000
     block_samples = target_sr // 10 * 4  # 400 ms block = 19200 samples
-    
-    # ITU-R BS.1770-4 K-weighting coefficients at 48kHz
-    # Stage 1: high-shelf filter (pre-filter)
-    stage1_b = [1.53512485958697, -2.69169618940638, 1.19839281085285]
-    stage1_a = [1.0, -1.69065929318241, 0.73248077421585]
-    # Stage 2: RLB high-pass filter
-    stage2_b = [1.0, -2.0, 1.0]
-    stage2_a = [1.0, -1.99004745483398, 0.99007225036621]
-    
-    def biquad_df2t(input: np.ndarray, b: list[float], a: list[float], state: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
-        """Apply biquad filter using Direct Form II Transposed, state carried across frames."""
-        b0, b1, b2 = b
-        a1, a2 = a[1], a[2]
-        if state is None:
-            state = np.zeros(2, dtype=np.float64)
-        out = np.empty_like(input)
-        for i in range(len(input)):
-            xi = float(input[i])
-            yi = b0 * xi + state[0]
-            state[0] = b1 * xi - a1 * yi + state[1]
-            state[1] = b2 * xi - a2 * yi
-            out[i] = yi
-        return out, state
-    
+    try:
+        container = av.open(str(path))
+    except Exception:
+        return None
+
+    k_graph = av.filter.Graph()
+    k_src = k_graph.add_abuffer(format="fltp", sample_rate=target_sr, layout="stereo", time_base=f"1/{target_sr}")
+    s1 = k_graph.add(
+        "biquad",
+        "b0=1.53512485958697:b1=-2.69169618940638:b2=1.19839281085285:"
+        "a0=1.0:a1=-1.69065929318241:a2=0.73248077421585",
+    )
+    s2 = k_graph.add(
+        "biquad",
+        "b0=1.0:b1=-2.0:b2=1.0:a0=1.0:a1=-1.99004745483398:a2=0.99007225036621",
+    )
+    k_sink = k_graph.add("abuffersink")
+    k_src.link_to(s1)
+    s1.link_to(s2)
+    s2.link_to(k_sink)
+    k_graph.configure()
+
     block_powers: list[float] = []
     peak = 0.0
-    carry_energy: np.ndarray | None = None  # shape (n_samples,)
-    carry_s1_l = np.zeros(2, dtype=np.float64)
-    carry_s1_r = np.zeros(2, dtype=np.float64)
-    carry_s2_l = np.zeros(2, dtype=np.float64)
-    carry_s2_r = np.zeros(2, dtype=np.float64)
+    carry_energy: np.ndarray | None = None
     total_frames = 0
+    pts_cursor = 0
 
-    def _process_resampled(out: Any) -> None:
-        nonlocal peak, carry_energy, carry_s1_l, carry_s1_r, carry_s2_l, carry_s2_r, total_frames
+    def _consume_filtered() -> None:
+        nonlocal carry_energy, total_frames
+        while True:
+            try:
+                f = k_sink.pull()
+                if f is None:
+                    break
+            except (av.BlockingIOError, av.EOFError, EOFError):
+                break
+            arr = f.to_ndarray()
+            if arr.size == 0:
+                continue
+            if arr.ndim == 2 and arr.shape[0] >= 2:
+                energy = arr[0].astype(np.float64) ** 2 + arr[1].astype(np.float64) ** 2
+            else:
+                flat = arr.reshape(-1, 2).astype(np.float64)
+                energy = flat[:, 0] ** 2 + flat[:, 1] ** 2
+            total_frames += energy.size
+            if carry_energy is not None:
+                energy = np.concatenate((carry_energy, energy))
+            if energy.size >= block_samples:
+                n_blocks = energy.size // block_samples
+                usable = energy[: n_blocks * block_samples].reshape(n_blocks, block_samples)
+                block_means = np.mean(usable, axis=1)
+                valid = block_means[block_means > 0.0]
+                if valid.size:
+                    lufs_vals = -0.691 + 10.0 * np.log10(valid)
+                    kept = valid[lufs_vals > -70.0]
+                    if kept.size:
+                        block_powers.extend(kept.tolist())
+                carry_energy = energy[n_blocks * block_samples :]
+            else:
+                carry_energy = energy
+
+    def _push_resampled(out: av.AudioFrame) -> None:
+        nonlocal peak, pts_cursor
         arr = out.to_ndarray()
         if arr.size == 0:
             return
-        # arr is (2, N) planar; transpose to (N, 2)
-        if arr.ndim == 2 and arr.shape[0] == 2:
-            arr = arr.T
-        elif arr.ndim == 1:
-            # packed interleaved (2*N,) -> reshape(-1, 2)
-            arr = arr.reshape(-1, 2)
         local_peak = float(np.max(np.abs(arr)))
-        if local_peak > peak: peak = local_peak
-        # Apply K-weighting Stage 1 (high shelf) with independent per-channel states
-        left_k, carry_s1_l = biquad_df2t(arr[:, 0], stage1_b, stage1_a, carry_s1_l)
-        right_k, carry_s1_r = biquad_df2t(arr[:, 1], stage1_b, stage1_a, carry_s1_r)
-        # Apply K-weighting Stage 2 (RLB high-pass) with independent per-channel states
-        left_f, carry_s2_l = biquad_df2t(left_k, stage2_b, stage2_a, carry_s2_l)
-        right_f, carry_s2_r = biquad_df2t(right_k, stage2_b, stage2_a, carry_s2_r)
-        # Sum channel energies (NOT mean!)
-        energy = left_f ** 2 + right_f ** 2
-        total_frames += len(energy)
-        if carry_energy is not None:
-            energy = np.concatenate((carry_energy, energy))
-        if energy.size >= block_samples:
-            n_blocks = energy.size // block_samples
-            usable = energy[: n_blocks * block_samples].reshape(n_blocks, block_samples)
-            block_means = np.mean(usable, axis=1)
-            for m in block_means:
-                ms = float(m)
-                if ms > 0.0:
-                    lufs = -0.691 + 10.0 * math.log10(ms)
-                    if lufs > -70.0:
-                        block_powers.append(ms)
-            carry_energy = energy[n_blocks * block_samples :]
-        else:
-            carry_energy = energy
+        if local_peak > peak:
+            peak = local_peak
+        out.pts = pts_cursor
+        out.time_base = Fraction(1, target_sr)
+        pts_cursor += int(out.samples)
+        k_src.push(out)
+        _consume_filtered()
 
     try:
-        container = av.open(str(path))
-    except Exception: return None
-    try:
         stream = next((s for s in container.streams if s.type == "audio"), None)
-        if stream is None: return None
-        # Use fltp for planar float output, transpose to (N, 2) interleaved
+        if stream is None:
+            return None
         resampler = av.AudioResampler(format="fltp", layout="stereo", rate=target_sr)
         for frame in container.decode(stream):
             for out in resampler.resample(frame):
-                _process_resampled(out)
-        # Flush remaining samples with preserved filter state and extract trailing blocks
+                _push_resampled(out)
         for out in resampler.resample(None):
-            _process_resampled(out)
+            _push_resampled(out)
+        k_src.push(None)
+        _consume_filtered()
         if not block_powers and carry_energy is not None and carry_energy.size > 0:
             ms = float(np.mean(carry_energy))
             if ms > 0.0 and (-0.691 + 10.0 * math.log10(ms)) > -70.0:
                 block_powers.append(ms)
-    finally: container.close()
-    if total_frames == 0 or not block_powers: return None
-    # Absolute gate: > -70.0 LUFS
-    ungated_mean = sum(block_powers) / len(block_powers)
-    ungated_lufs = -0.691 + 10.0 * math.log10(ungated_mean)
-    # Relative gate: >= ungated - 10.0 LUFS
+    finally:
+        container.close()
+    if total_frames == 0 or not block_powers:
+        return None
+    bp = np.asarray(block_powers, dtype=np.float64)
+    ungated_lufs = -0.691 + 10.0 * math.log10(float(np.mean(bp)))
     rel_gate = ungated_lufs - 10.0
-    gated = [p for p in block_powers if (-0.691 + 10.0 * math.log10(p)) >= rel_gate]
-    if not gated: return None
-    mean_sq = sum(gated) / len(gated)
-    integrated_lufs = -0.691 + 10.0 * math.log10(mean_sq)
+    gated = bp[(-0.691 + 10.0 * np.log10(bp)) >= rel_gate]
+    if gated.size == 0:
+        return None
+    integrated_lufs = -0.691 + 10.0 * math.log10(float(np.mean(gated)))
     track_gain_db = max(-24.0, min(24.0, -18.0 - integrated_lufs))
-    return {"track_gain_db": round(track_gain_db, 2), "track_peak": round(float(peak), 6), "integrated_lufs": round(integrated_lufs, 2),}
+    return {"track_gain_db": round(track_gain_db, 2), "track_peak": round(float(peak), 6), "integrated_lufs": round(integrated_lufs, 2)}
 
 def write_replaygain_tags(path: Path | str, track_gain_db: float, track_peak: float, album_gain_db: float | None = None, album_peak: float | None = None,) -> bool:
     target = Path(path)

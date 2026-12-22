@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING: from .library_db import LibraryIndex
 
-from .client import PROJECT_ROOT
+from .storage_utils import PROJECT_ROOT
 
 DEFAULT_ANALYTICS_DB_PATH = PROJECT_ROOT / "data" / "analytics.db"
 

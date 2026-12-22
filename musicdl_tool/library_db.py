@@ -11,8 +11,7 @@ import unicodedata
 from pathlib import Path
 from typing import Any
 
-from .client import PROJECT_ROOT
-from .storage_utils import is_music_volume_available, normalize_track_key, probe_unicode_path
+from .storage_utils import PROJECT_ROOT, is_music_volume_available, normalize_track_key, probe_unicode_path
 from .tags import AUDIO_EXTS, SKIP_DIRS, detect_issues, read_tags
 
 DEFAULT_LIBRARY_DB_PATH = PROJECT_ROOT / "data" / "library.db"
@@ -81,6 +80,10 @@ class LibraryIndex:
         self._conn = sqlite3.connect(str(self._db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL;")
+        self._conn.execute("PRAGMA synchronous=NORMAL;")
+        self._conn.execute("PRAGMA temp_store=MEMORY;")
+        self._conn.execute("PRAGMA cache_size=-4000;")
+        self._conn.execute("PRAGMA mmap_size=0;")
         self._conn.execute("PRAGMA busy_timeout=5000;")
         self._init_schema()
         if self._manifest_path and self._manifest_path.exists():
@@ -288,17 +291,35 @@ class LibraryIndex:
                 "skipped": "volume_offline",
             }
         disk_files: dict[str, tuple[os.stat_result, Path]] = {}
-        for root, _dirs, filenames in os.walk(music_dir):
-            _dirs[:] = [d for d in _dirs if d not in SKIP_DIRS and not d.startswith(".")]
-            for fname in filenames:
-                if fname.startswith(".") or fname.startswith("._"): continue
-                fpath = Path(root) / fname
-                if fpath.suffix.lower() not in AUDIO_EXTS: continue
-                rel = normalize_track_key(str(fpath.relative_to(music_dir)))
-                try:
-                    st = fpath.stat()
-                except OSError: continue
-                disk_files[rel] = (st, fpath)
+        base_str = str(music_dir)
+        base_prefix_len = len(base_str.rstrip(os.sep)) + 1
+
+        def _scan_dir(dir_path: str) -> None:
+            try:
+                with os.scandir(dir_path) as it:
+                    for entry in it:
+                        name = entry.name
+                        if name.startswith("."):
+                            continue
+                        try:
+                            if entry.is_dir(follow_symlinks=False):
+                                if name not in SKIP_DIRS:
+                                    _scan_dir(entry.path)
+                            elif entry.is_file(follow_symlinks=False):
+                                if name.startswith("._"):
+                                    continue
+                                dot = name.rfind(".")
+                                if dot < 0 or name[dot:].lower() not in AUDIO_EXTS:
+                                    continue
+                                st = entry.stat(follow_symlinks=False)
+                                rel = normalize_track_key(entry.path[base_prefix_len:])
+                                disk_files[rel] = (st, Path(entry.path))
+                        except OSError:
+                            continue
+            except OSError:
+                return
+
+        _scan_dir(base_str)
         with self._lock:
             rows = self._conn.execute("SELECT file, mtime, size_bytes, lossless_verdict, lossless_cutoff_hz FROM tracks").fetchall()
         existing: dict[str, tuple[float, int, str | None, float | None, str]] = {}
@@ -389,9 +410,31 @@ class LibraryIndex:
                 raw_keys_to_remove.append(existing[rel][4])
 
         if pending_upserts or raw_keys_to_remove:
+            now_ts = time.time()
             with self._lock:
-                for row_data in pending_upserts:
-                    self._upsert_track_row(**row_data, commit=False)
+                if pending_upserts:
+                    self._conn.executemany(
+                        """
+                        INSERT OR REPLACE INTO tracks (
+                            file, mtime, size_bytes, ext, sample_rate, bits_per_sample,
+                            bitrate, duration, title, artist, album, albumartist,
+                            tracknumber, discnumber, track_num_int, disc_num_int,
+                            date, genre, has_cover, issues_json, error,
+                            lossless_verdict, lossless_cutoff_hz, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        [
+                            (
+                                r["file"], r["mtime"], r["size_bytes"], r["ext"], r["sample_rate"],
+                                r["bits_per_sample"], r["bitrate"], r["duration"], r["title"], r["artist"],
+                                r["album"], r["albumartist"], r["tracknumber"], r["discnumber"],
+                                r["track_num_int"], r["disc_num_int"], r["date"], r["genre"], r["has_cover"],
+                                r["issues_json"], r["error"], r["lossless_verdict"], r["lossless_cutoff_hz"],
+                                now_ts,
+                            )
+                            for r in pending_upserts
+                        ],
+                    )
                 if raw_keys_to_remove:
                     chunk_size = 500
                     for i in range(0, len(raw_keys_to_remove), chunk_size):
@@ -400,6 +443,10 @@ class LibraryIndex:
                         self._conn.execute(f"DELETE FROM tracks WHERE file IN ({placeholders})", chunk)
                     removed = len(removed_files)
                 self._conn.commit()
+                try:
+                    self._conn.execute("PRAGMA shrink_memory;")
+                except Exception:
+                    pass
         scanned_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
         self._set_meta("scanned_at", scanned_at)
         with self._lock:

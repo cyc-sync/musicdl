@@ -7,7 +7,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .client import PROJECT_ROOT
+from .storage_utils import PROJECT_ROOT
 from .storage_utils import atomic_write_json
 
 DEFAULT_SOURCE_HEALTH_PATH = PROJECT_ROOT / "data" / "source_health.json"

@@ -23,31 +23,58 @@ import webbrowser
 from collections import OrderedDict
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import importlib
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, quote, urlparse
 
-import httpx
-
 from .analytics import AnalyticsStore
-from .client import MusicDLClient, PROJECT_ROOT, _sanitize_filename
 from .download_queue import DownloadQueueManager
-from .dsp import EQ_BANDS, EQ_PRESETS, compute_replaygain_ebur128, write_replaygain_tags
-from .enrich import download_cover
-from .fake_lossless import DEFAULT_MUSIC_DIR
+from .dsp import EQ_BANDS, EQ_PRESETS
 from .library_db import LibraryIndex
-from .storage_utils import atomic_write_json, normalize_track_key
-from .lossless_check import check_lossless
-from .lyrics import get_lyrics as fetch_track_lyrics, set_lrc_offset
-from .macos_media import MacOSMediaController
 from .player import (AudioPlayer, extract_cover, extract_lyrics, list_output_devices, transcode_wav_stream,)
-from .playlist_import import fetch_online_album, fetch_online_playlist, match_playlist_against_library, search_netease_albums
 from .playlists import PlaylistStore, normalize_track_path, parse_m3u_file, scan_folder_audio_files
-from .postprocess import postprocess_track
 from .source_health import LOSSLESS_EXTS as _SH_LOSSLESS_EXTS, SourceHealthTracker
-from .watcher import _is_foobar_running
-from .pymusicdl_client import PyMusicDLClient, _norm_album
+from .storage_utils import DEFAULT_MUSIC_DIR, PROJECT_ROOT, atomic_write_json, normalize_track_key
 from .tags import (ALLOWED_TAG_KEYS, AUDIO_EXTS, batch_update_tags, detect_issues, list_tag_backups, read_tags, rollback_tag_backup, scan_library, write_tags,)
+from .watcher import _is_foobar_running
+
+_LAZY_IMPORTS: dict[str, tuple[str, str | None]] = {
+    "httpx": ("httpx", None),
+    "MacOSMediaController": (".macos_media", "MacOSMediaController"),
+    "MusicDLClient": (".client", "MusicDLClient"),
+    "_sanitize_filename": (".client", "_sanitize_filename"),
+    "PyMusicDLClient": (".pymusicdl_client", "PyMusicDLClient"),
+    "_norm_album": (".pymusicdl_client", "_norm_album"),
+    "download_cover": (".enrich", "download_cover"),
+    "check_lossless": (".lossless_check", "check_lossless"),
+    "fetch_track_lyrics": (".lyrics", "get_lyrics"),
+    "set_lrc_offset": (".lyrics", "set_lrc_offset"),
+    "fetch_online_album": (".playlist_import", "fetch_online_album"),
+    "fetch_online_playlist": (".playlist_import", "fetch_online_playlist"),
+    "match_playlist_against_library": (".playlist_import", "match_playlist_against_library"),
+    "search_netease_albums": (".playlist_import", "search_netease_albums"),
+    "postprocess_track": (".postprocess", "postprocess_track"),
+    "compute_replaygain_ebur128": (".dsp", "compute_replaygain_ebur128"),
+    "write_replaygain_tags": (".dsp", "write_replaygain_tags"),
+}
+
+
+def _lazy(name: str) -> Any:
+    g = globals()
+    if name in g:
+        return g[name]
+    mod_name, attr = _LAZY_IMPORTS[name]
+    mod = importlib.import_module(mod_name, __package__ if mod_name.startswith(".") else None)
+    val = mod if attr is None else getattr(mod, attr)
+    g[name] = val
+    return val
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_IMPORTS:
+        return _lazy(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 _AUDIO_MIME_MAP = {
     ".flac": "audio/flac",
@@ -471,7 +498,12 @@ def _get_cached_env_status(ttl: float = 8.0) -> dict[str, bool]:
         if cached and (now - ts) < ttl:
             return dict(cached)
     try:
-        go_healthy = MusicDLClient(timeout=1.5).health()
+        if "MusicDLClient" in globals():
+            go_healthy = _lazy("MusicDLClient")(timeout=1.5).health()
+        else:
+            with socket.create_connection(("127.0.0.1", 8080), timeout=0.25):
+                pass
+            go_healthy = _lazy("MusicDLClient")(timeout=1.5).health()
     except Exception:
         go_healthy = False
     fresh = {
@@ -558,9 +590,10 @@ def _recompute_manifest_counts(manifest: dict[str, Any]) -> None:
 def _format_album_folder_name(artist: str, album: str) -> str:
     a = str(artist or "").strip()
     alb = str(album or "").strip()
+    sanitize = _lazy("_sanitize_filename")
     if a and alb:
-        return _sanitize_filename(f"{a} - {alb}")
-    return _sanitize_filename(alb or a or "未知专辑")
+        return sanitize(f"{a} - {alb}")
+    return sanitize(alb or a or "未知专辑")
 
 _PARENS_SUFFIX_RE = re.compile(r"[\(\[（【][^\)\]）】]*[\)\]）】]")
 _TRACK_PREFIX_RE = re.compile(r"^(\d{1,3})\s*-\s*")
@@ -576,8 +609,9 @@ def _ensure_fresh_library_for_matching(state: _WebAppState) -> None:
         pass
 
 def _is_album_match(cand_album: str, expected_album: str) -> bool:
-    ta = _norm_album(expected_album)
-    ca = _norm_album(cand_album)
+    norm_album = _lazy("_norm_album")
+    ta = norm_album(expected_album)
+    ca = norm_album(cand_album)
     if not ta or not ca:
         return False
     if ca == ta:
@@ -585,22 +619,23 @@ def _is_album_match(cand_album: str, expected_album: str) -> bool:
     return len(ta) >= 2 and len(ca) >= 2 and (ta in ca or ca in ta)
 
 def _is_title_artist_match(song: dict[str, Any], title: str, artist: str) -> bool:
-    tt = _norm_album(title)
-    cn = _norm_album(song.get("name", ""))
+    norm_album = _lazy("_norm_album")
+    tt = norm_album(title)
+    cn = norm_album(song.get("name", ""))
     if tt and cn:
         if not (cn == tt or (len(tt) >= 2 and (tt in cn or cn in tt))):
             return False
     elif tt:
         return False
-    ta = _norm_album(artist)
-    ca = _norm_album(song.get("artist", ""))
+    ta = norm_album(artist)
+    ca = norm_album(song.get("artist", ""))
     if ta and ca:
         if not (ca == ta or (len(ta) >= 2 and (ta in ca or ca in ta))):
             return False
     return True
 
 def _pick_best_album_candidate(
-    client: PyMusicDLClient,
+    client: Any,
     *,
     title: str,
     artist: str,
@@ -709,9 +744,9 @@ class _WebAppState:
         self._album_context_lock = threading.Lock()
         self._album_context: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self.player.add_listener(self._on_player_event)
-        self.media_controller: MacOSMediaController | None = None
+        self.media_controller: Any = None
         if enable_media_controller:
-            self.media_controller = MacOSMediaController(self.player)
+            self.media_controller = _lazy("MacOSMediaController")(self.player)
             self.player.add_listener(self.media_controller.on_player_event)
 
     def _broadcast_sse(self, event_type: str, payload: dict[str, Any]) -> None:
@@ -903,8 +938,8 @@ class _WebAppState:
         if cover_url and cover_bytes is None and not cover_failed:
             fetched: bytes | None = None
             try:
-                with httpx.Client(timeout=10.0) as client:
-                    fetched = download_cover(cover_url, client)
+                with _lazy("httpx").Client(timeout=10.0) as client:
+                    fetched = _lazy("download_cover")(cover_url, client)
             except Exception:
                 fetched = None
             with self._album_context_lock:
@@ -936,7 +971,7 @@ class _WebAppState:
             try:
                 album_ctx = self._get_album_context_for_dir(resolved_saved.parent)
                 cover_bytes = album_ctx.get("cover_bytes") if album_ctx else None
-                pp = postprocess_track(
+                pp = _lazy("postprocess_track")(
                     saved_path,
                     library=self.library,
                     check_quality=False,
@@ -1562,7 +1597,7 @@ def _make_handler(state: _WebAppState) -> type[BaseHTTPRequestHandler]:
                     fetch_raw = (qs.get("fetch", ["1"])[0] or "1").lower()
                     force_raw = (qs.get("force", ["0"])[0] or "0").lower()
                     resolved = _resolve_authorized_track(file_key, state)
-                    res = fetch_track_lyrics(resolved, fetch_online=fetch_raw in ("1", "true", "yes"), force=force_raw in ("1", "true", "yes"), save_lrc=True,)
+                    res = _lazy("fetch_track_lyrics")(resolved, fetch_online=fetch_raw in ("1", "true", "yes"), force=force_raw in ("1", "true", "yes"), save_lrc=True,)
                     return self._send_json(res)
                 if path == "/api/favorites":
                     files = state.playlists.list_favorites()
@@ -1627,14 +1662,14 @@ def _make_handler(state: _WebAppState) -> type[BaseHTTPRequestHandler]:
                     scored: list[tuple[int, float, dict[str, Any]]] = []
                     t_search0 = time.monotonic()
                     if engine == "pymusicdl":
-                        client = PyMusicDLClient(sources=sources, search_size_per_source=5)
+                        client = _lazy("PyMusicDLClient")(sources=sources, search_size_per_source=5)
                         results = client.search(query, sources=sources)
                         for song in results:
                             score = float(client.score_match(song, query))
                             tier = int(song.get("quality_tier") or 0)
                             scored.append((tier, score, song))
                     else:
-                        go_client = MusicDLClient()
+                        go_client = _lazy("MusicDLClient")()
                         go_client.ensure_server()
                         results = go_client.search(query, sources=sources)
                         for song in results:
@@ -1683,12 +1718,13 @@ def _make_handler(state: _WebAppState) -> type[BaseHTTPRequestHandler]:
                     except (ValueError, RuntimeError) as exc:
                         return self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
                     custom_filename = body.get("filename")
-                    if custom_filename and isinstance(custom_filename, str): filename = _sanitize_filename(custom_filename.strip())
+                    sanitize = _lazy("_sanitize_filename")
+                    if custom_filename and isinstance(custom_filename, str): filename = sanitize(custom_filename.strip())
                     else:
                         artist = str(song.get("artist") or "").strip()
                         name = str(song.get("name") or "").strip()
                         base_name = f"{artist} - {name}" if artist and name else (name or artist or "track")
-                        filename = _sanitize_filename(base_name)
+                        filename = sanitize(base_name)
                     do_play = bool(body.get("play_after", False) or body.get("play_in_foobar", False))
                     meta = {
                         "title": str(song.get("name") or song.get("title") or "").strip(),
@@ -1953,9 +1989,9 @@ def _make_handler(state: _WebAppState) -> type[BaseHTTPRequestHandler]:
                     url = str(body.get("url") or "").strip()
                     if not url: return self._send_json({"error": "请输入歌单链接或 ID"}, status=HTTPStatus.BAD_REQUEST)
                     try:
-                        remote = fetch_online_playlist(url)
+                        remote = _lazy("fetch_online_playlist")(url)
                     except (ValueError, NotImplementedError) as exc: return self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
-                    diff = match_playlist_against_library(remote.get("tracks") or [], state.library)
+                    diff = _lazy("match_playlist_against_library")(remote.get("tracks") or [], state.library)
                     return self._send_json({"ok": True, "playlist": remote, "diff": diff})
                 if path == "/api/playlists/import-online/apply":
                     name = str(body.get("name") or "导入的歌单").strip() or "导入的歌单"
@@ -1976,13 +2012,13 @@ def _make_handler(state: _WebAppState) -> type[BaseHTTPRequestHandler]:
                                     artist = str(t.get("artist") or "").strip()
                                     query = f"{artist} {title}".strip()
                                     if not query: continue
-                                    client = PyMusicDLClient(search_size_per_source=3)
+                                    client = _lazy("PyMusicDLClient")(search_size_per_source=3)
                                     results = client.search(query)
                                     if not results: continue
                                     results.sort(key=lambda s: (int(s.get("quality_tier") or 0), float(client.score_match(s, query))), reverse=True,)
                                     best = results[0]
                                     base_name = f"{artist} - {title}" if artist and title else (title or artist)
-                                    filename = _sanitize_filename(base_name)
+                                    filename = _lazy("_sanitize_filename")(base_name)
                                     state.downloads.enqueue(
                                         candidate_id=f"imp_{uuid.uuid4().hex[:10]}",
                                         engine="pymusicdl",
@@ -2006,17 +2042,17 @@ def _make_handler(state: _WebAppState) -> type[BaseHTTPRequestHandler]:
                     try:
                         limit = min(max(int(body.get("limit") or 12), 1), 30)
                     except (TypeError, ValueError): limit = 12
-                    albums = search_netease_albums(query, limit=limit)
+                    albums = _lazy("search_netease_albums")(query, limit=limit)
                     return self._send_json({"ok": True, "query": query, "albums": albums, "count": len(albums)})
                 if path == "/api/album/fetch":
                     url_or_id = str(body.get("url_or_id") or body.get("url") or body.get("id") or "").strip()
                     if not url_or_id: return self._send_json({"error": "请输入专辑链接或网易云专辑 ID"}, status=HTTPStatus.BAD_REQUEST)
                     try:
-                        album = fetch_online_album(url_or_id)
+                        album = _lazy("fetch_online_album")(url_or_id)
                     except (ValueError, NotImplementedError) as exc:
                         return self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
                     _ensure_fresh_library_for_matching(state)
-                    diff = match_playlist_against_library(album.get("tracks") or [], state.library, strict_album=True)
+                    diff = _lazy("match_playlist_against_library")(album.get("tracks") or [], state.library, strict_album=True)
                     folder_name = _format_album_folder_name(album.get("artist") or "", album.get("name") or "")
                     default_target_dir = f"专辑/{folder_name}"
                     return self._send_json({"ok": True, "album": album, "diff": diff, "default_target_dir": default_target_dir})
@@ -2050,7 +2086,7 @@ def _make_handler(state: _WebAppState) -> type[BaseHTTPRequestHandler]:
                     raw_sources = body.get("sources")
                     sources = ([str(s).strip() for s in raw_sources if str(s).strip()] if isinstance(raw_sources, list) and raw_sources else None)
                     _ensure_fresh_library_for_matching(state)
-                    diff = match_playlist_against_library(tracks, state.library, strict_album=True)
+                    diff = _lazy("match_playlist_against_library")(tracks, state.library, strict_album=True)
                     diff_items = list(diff.get("items") or [])
                     existing_in_dir: dict[str, str] = {}
                     existing_album_files: list[Path] = []
@@ -2069,10 +2105,11 @@ def _make_handler(state: _WebAppState) -> type[BaseHTTPRequestHandler]:
                             pass
                     slots: list[dict[str, Any]] = []
                     to_download: list[tuple[int, dict[str, Any], str]] = []
+                    sanitize = _lazy("_sanitize_filename")
                     for album_idx, t in enumerate(tracks, start=1):
                         title = str(t.get("title") or t.get("name") or "").strip()
                         artist = str(t.get("artist") or album_artist or "").strip()
-                        stem = _sanitize_filename(f"{album_idx:02d} - {title}" if title else f"{album_idx:02d} - track")
+                        stem = sanitize(f"{album_idx:02d} - {title}" if title else f"{album_idx:02d} - track")
                         stem_nfc = unicodedata.normalize("NFC", stem)
                         slot_file: str | None = None
                         if only_missing:
@@ -2102,7 +2139,7 @@ def _make_handler(state: _WebAppState) -> type[BaseHTTPRequestHandler]:
                     if to_download:
                         items_copy = list(to_download)
                         def _queue_album_tracks() -> None:
-                            client = PyMusicDLClient(sources=sources, search_size_per_source=4)
+                            client = _lazy("PyMusicDLClient")(sources=sources, search_size_per_source=4)
                             def _resolve_and_enqueue(entry: tuple[int, dict[str, Any], str]) -> None:
                                 _album_idx, t, stem = entry
                                 title = str(t.get("title") or t.get("name") or "").strip()
@@ -2176,7 +2213,7 @@ def _make_handler(state: _WebAppState) -> type[BaseHTTPRequestHandler]:
                                 return
                             for fp in files_to_unify:
                                 try:
-                                    postprocess_track(
+                                    _lazy("postprocess_track")(
                                         fp,
                                         library=state.library,
                                         fetch_lyrics=False,
@@ -2206,7 +2243,7 @@ def _make_handler(state: _WebAppState) -> type[BaseHTTPRequestHandler]:
                     if not is_batch:
                         file_key = str(body.get("file") or "").strip()
                         resolved = _resolve_in_music_dir(file_key, state.music_dir)
-                        res = check_lossless(resolved)
+                        res = _lazy("check_lossless")(resolved)
                         verdict = str(res.get("verdict") or "")
                         cutoff = res.get("cutoff_hz")
                         try:
@@ -2229,7 +2266,7 @@ def _make_handler(state: _WebAppState) -> type[BaseHTTPRequestHandler]:
                                     with state._quality_lock: state._quality_batch["current"] = rel
                                     try:
                                         resolved = _resolve_in_music_dir(rel, state.music_dir)
-                                        res = check_lossless(resolved)
+                                        res = _lazy("check_lossless")(resolved)
                                         state.library.update_lossless_verdict(rel, str(res.get("verdict") or ""), res.get("cutoff_hz"),)
                                     except Exception as exc:
                                         with state._quality_lock: state._quality_batch["error"] = str(exc)
@@ -2292,9 +2329,9 @@ def _make_handler(state: _WebAppState) -> type[BaseHTTPRequestHandler]:
                 if path == "/api/library/replaygain":
                     file_key = str(body.get("file") or "")
                     resolved = _resolve_in_music_dir(file_key, state.music_dir)
-                    rg = compute_replaygain_ebur128(resolved)
+                    rg = _lazy("compute_replaygain_ebur128")(resolved)
                     if rg is None: return self._send_json({"error": "无法计算响度（文件为空或静音）"}, status=HTTPStatus.BAD_REQUEST)
-                    ok = write_replaygain_tags(resolved, rg["track_gain_db"], rg["track_peak"])
+                    ok = _lazy("write_replaygain_tags")(resolved, rg["track_gain_db"], rg["track_peak"])
                     if not ok: return self._send_json({"error": "该格式暂不支持写入 ReplayGain 标签"}, status=HTTPStatus.BAD_REQUEST)
                     return self._send_json({"ok": True, "file": file_key, "replaygain": rg})
                 if path == "/api/tags/update":
@@ -2347,7 +2384,7 @@ def _make_handler(state: _WebAppState) -> type[BaseHTTPRequestHandler]:
                         offset_ms = int(body.get("offset_ms") or 0)
                     except (TypeError, ValueError): return self._send_json({"error": "offset_ms 必须为整数"}, status=HTTPStatus.BAD_REQUEST)
                     offset_ms = max(-60000, min(60000, offset_ms))
-                    ok = set_lrc_offset(resolved, offset_ms)
+                    ok = _lazy("set_lrc_offset")(resolved, offset_ms)
                     if not ok: return self._send_json({"error": "未找到可写入偏移的歌词文件"}, status=HTTPStatus.BAD_REQUEST)
                     return self._send_json({"ok": True, "file": file_key, "offset_ms": offset_ms})
                 self._send_json({"error": "Not found"}, status=HTTPStatus.NOT_FOUND)

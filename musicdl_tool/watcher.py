@@ -9,7 +9,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from .fake_lossless import DEFAULT_MUSIC_DIR
+from .storage_utils import DEFAULT_MUSIC_DIR
 
 def _log(msg: str) -> None:
     ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
