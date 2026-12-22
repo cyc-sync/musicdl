@@ -5,6 +5,7 @@ import SwiftUI
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     var onTerminate: (() -> Void)?
+    var onReopenMainWindow: (() -> Void)?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
@@ -13,6 +14,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         false
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag {
+            onReopenMainWindow?()
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        for w in NSApp.windows where w.canBecomeMain {
+            w.makeKeyAndOrderFront(nil)
+        }
+        return true
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -41,7 +53,6 @@ enum SelfTestRunner {
         let dspSettings = store.loadDSPSettings()
         let devices = CoreAudioHAL.listOutputDevices()
 
-        // Verify DSPProcessor math (gain, mute, 10-band EQ, soft-clip)
         let dsp = DSPProcessor()
         var testCfg = DSPSettings()
         testCfg.volume = 0.5
@@ -88,16 +99,22 @@ enum SelfTestRunner {
 struct MusicDLNativeApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
     @StateObject private var appState = AppState()
+    @Environment(\.openWindow) private var openWindow
 
     var body: some Scene {
-        WindowGroup("MusicDL") {
+        Window("MusicDL", id: "main") {
             MainWindowView()
                 .environmentObject(appState)
                 .onAppear {
-                    appDelegate.onTerminate = { [weak appState] in
+                    let state = appState
+                    let opener = openWindow
+                    appDelegate.onTerminate = {
                         Task { @MainActor in
-                            appState?.shutdown()
+                            state.shutdown()
                         }
+                    }
+                    appDelegate.onReopenMainWindow = {
+                        opener(id: "main")
                     }
                 }
         }
@@ -126,10 +143,8 @@ struct MusicDLNativeApp: App {
             Button("上一首") { appState.playPrevious() }
             Divider()
             Button("显示主窗口") {
+                openWindow(id: "main")
                 NSApp.activate(ignoringOtherApps: true)
-                for w in NSApp.windows {
-                    if w.canBecomeMain { w.makeKeyAndOrderFront(nil) }
-                }
             }
             Button("退出 MusicDL") {
                 appState.shutdown()
