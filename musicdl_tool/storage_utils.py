@@ -9,6 +9,9 @@ import unicodedata
 from pathlib import Path
 from typing import Any
 
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_MUSIC_DIR = Path("/Volumes/Sandisk TF/音乐")
+
 
 def normalize_track_key(key: str) -> str:
     """Normalize a relative or absolute track path key to POSIX NFC form."""

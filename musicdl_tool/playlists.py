@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote
 
-from .client import PROJECT_ROOT
+from .storage_utils import PROJECT_ROOT
 from .storage_utils import atomic_write_json, is_music_volume_available
 from .tags import AUDIO_EXTS, SKIP_DIRS
 

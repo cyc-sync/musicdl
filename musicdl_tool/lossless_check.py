@@ -9,49 +9,59 @@ from mutagen import File as MutagenFile
 
 LOSSY_EXTS = {".mp3", ".ogg", ".opus", ".aac", ".wma"}
 
+def _frame_to_mono_f32(frame: av.AudioFrame) -> np.ndarray:
+    arr = frame.to_ndarray()
+    n_samp = int(frame.samples)
+    n_ch = int(getattr(frame.layout, "nb_channels", 0) or 1)
+    if frame.format.is_planar:
+        mono = arr.astype(np.float32).mean(axis=0)
+    else:
+        flat = arr.astype(np.float32).reshape(-1)
+        mono = flat.reshape(n_samp, n_ch).mean(axis=1) if (n_ch > 1 and flat.size == n_samp * n_ch) else flat
+    if np.issubdtype(arr.dtype, np.integer):
+        info = np.iinfo(arr.dtype)
+        scale = float(max(abs(info.min), abs(info.max)))
+        if scale > 0:
+            mono = mono / scale
+    return mono
+
 def _decode_window_mono(container: av.container.InputContainer, stream: av.audio.stream.AudioStream, start_s: float, window_s: float) -> np.ndarray:
     sr = stream.rate
-    if not sr: return np.empty(0, dtype=np.float32)
+    if not sr:
+        return np.empty(0, dtype=np.float32)
     time_base = stream.time_base
     if time_base is not None and start_s > 0:
         pts = int(start_s / float(time_base))
         try:
             container.seek(pts, stream=stream, backward=True, any_frame=False)
-        except av.error.FFmpegError: pass
+        except av.error.FFmpegError:
+            pass
     target_samples = int(sr * window_s)
     chunks: list[np.ndarray] = []
     collected = 0
     try:
         for frame in container.decode(stream):
-            arr = frame.to_ndarray()
-            if arr.ndim == 2:
-                if frame.format.is_planar: mono = arr.astype(np.float32).mean(axis=0)
-                else: mono = arr.astype(np.float32).mean(axis=1)
-            else: mono = arr.astype(np.float32)
-            if np.issubdtype(arr.dtype, np.integer):
-                info = np.iinfo(arr.dtype)
-                scale = float(max(abs(info.min), info.max))
-                if scale > 0: mono = mono / scale
+            mono = _frame_to_mono_f32(frame)
             chunks.append(mono)
             collected += mono.size
-            if collected >= target_samples: break
-    except av.error.InvalidDataError: pass
-    if not chunks: return np.empty(0, dtype=np.float32)
+            if collected >= target_samples:
+                break
+    except av.error.InvalidDataError:
+        pass
+    if not chunks:
+        return np.empty(0, dtype=np.float32)
     return np.concatenate(chunks)[:target_samples]
 
 def _avg_spectrum_db(samples: np.ndarray, sr: int, n_fft: int = 8192) -> tuple[np.ndarray, np.ndarray]:
-    if samples.size < n_fft: return np.empty(0), np.empty(0)
+    if samples.size < n_fft:
+        return np.empty(0), np.empty(0)
     window = np.hanning(n_fft).astype(np.float32)
     hop = n_fft // 2
-    psd_acc = np.zeros(n_fft // 2 + 1, dtype=np.float64)
-    count = 0
-    for start in range(0, samples.size - n_fft + 1, hop):
-        seg = samples[start : start + n_fft] * window
-        spec = np.fft.rfft(seg)
-        psd_acc += (spec.real * spec.real + spec.imag * spec.imag)
-        count += 1
-    if count == 0: return np.empty(0), np.empty(0)
-    psd = psd_acc / count
+    windows = np.lib.stride_tricks.sliding_window_view(samples, n_fft)[::hop]
+    if windows.shape[0] == 0:
+        return np.empty(0), np.empty(0)
+    spec = np.fft.rfft(windows * window, axis=1)
+    psd = np.mean(spec.real.astype(np.float64) ** 2 + spec.imag.astype(np.float64) ** 2, axis=0)
     win_power = float(np.sum(window * window))
     psd_norm = psd / max(win_power * (n_fft / 4.0), 1e-18)
     db = 10.0 * np.log10(np.maximum(psd_norm, 1e-20))
@@ -60,7 +70,8 @@ def _avg_spectrum_db(samples: np.ndarray, sr: int, n_fft: int = 8192) -> tuple[n
 
 def check_lossless(path: str | Path, window_s: float = 8.0) -> dict[str, Any]:
     p = Path(path)
-    if not p.exists(): raise FileNotFoundError(f"Audio file not found: {p}")
+    if not p.exists():
+        raise FileNotFoundError(f"Audio file not found: {p}")
     ext = p.suffix.lower()
     meta = MutagenFile(str(p))
     ainfo = getattr(meta, "info", None) if meta is not None else None
@@ -101,53 +112,12 @@ def check_lossless(path: str | Path, window_s: float = 8.0) -> dict[str, Any]:
             result["nyquist_hz"] = sr // 2
             dur = duration or (float(stream.duration * stream.time_base) if stream.duration and stream.time_base else 0.0)
             result["duration"] = round(dur, 2)
-            if dur > window_s * 2: starts = sorted([dur * 0.25, dur * 0.50, dur * 0.75])
-            else: starts = [0.0]
+            starts = [dur * 0.25, dur * 0.50, dur * 0.75] if dur > window_s * 2 else [0.0]
             all_samples: list[np.ndarray] = []
-            win_idx = 0
-            cur_chunks: list[np.ndarray] = []
-            cur_count = 0
-            target_samples = int(sr * window_s)
-            sample_cursor = 0
-            start_samples = [int(st * sr) for st in starts]
-            for pkt in container.demux(stream):
-                if win_idx >= len(start_samples): break
-                if pkt.dts is None: continue
-                try:
-                    frames = pkt.decode()
-                except av.error.InvalidDataError: continue
-                for frame in frames:
-                    n_samp = int(frame.samples)
-                    frame_end = sample_cursor + n_samp
-                    need_start = start_samples[win_idx]
-                    if frame_end <= need_start:
-                        sample_cursor = frame_end
-                        continue
-                    arr = frame.to_ndarray()
-                    n_ch = int(getattr(frame.layout, "nb_channels", 0) or 1)
-                    if frame.format.is_planar: mono = arr.astype(np.float32).mean(axis=0)
-                    else:
-                        flat = arr.astype(np.float32).reshape(-1)
-                        if n_ch > 1 and flat.size == n_samp * n_ch: mono = flat.reshape(n_samp, n_ch).mean(axis=1)
-                        else: mono = flat
-                    if np.issubdtype(arr.dtype, np.integer):
-                        info = np.iinfo(arr.dtype)
-                        scale = float(max(abs(info.min), abs(info.max)))
-                        if scale > 0: mono = mono / scale
-                    if sample_cursor < need_start: mono = mono[need_start - sample_cursor :]
-                    sample_cursor = frame_end
-                    cur_chunks.append(mono)
-                    cur_count += mono.size
-                    if cur_count >= target_samples:
-                        seg = np.concatenate(cur_chunks)[:target_samples]
-                        if seg.size >= 8192: all_samples.append(seg)
-                        cur_chunks = []
-                        cur_count = 0
-                        win_idx += 1
-                        if win_idx >= len(start_samples): break
-            if cur_chunks and win_idx < len(start_samples):
-                seg = np.concatenate(cur_chunks)
-                if seg.size >= 8192: all_samples.append(seg)
+            for st in starts:
+                seg = _decode_window_mono(container, stream, st, window_s)
+                if seg.size >= 8192:
+                    all_samples.append(seg)
     except Exception as e:
         result["verdict"] = "error"
         result["reason"] = f"decode failed: {e}"
@@ -263,24 +233,28 @@ def _decode_fingerprint_waveform(path: Path, target_sr: int = 8000, max_seconds:
 def _band_fingerprint(samples: np.ndarray, sr: int = 8000, win_s: float = 1.0, hop_s: float = 0.5, n_bands: int = 24) -> np.ndarray:
     n_fft = int(sr * win_s)
     hop = int(sr * hop_s)
-    if samples.size < n_fft: return np.empty((0, n_bands), dtype=np.float32)
+    if samples.size < n_fft:
+        return np.empty((0, n_bands), dtype=np.float32)
     window = np.hanning(n_fft).astype(np.float32)
+    windows = np.lib.stride_tricks.sliding_window_view(samples, n_fft)[::hop]
+    if windows.shape[0] == 0:
+        return np.empty((0, n_bands), dtype=np.float32)
+    spec = np.fft.rfft(windows * window, axis=1)
+    pwr = (spec.real * spec.real + spec.imag * spec.imag).astype(np.float32)
     freqs = np.fft.rfftfreq(n_fft, d=1.0 / sr)
     edges = np.geomspace(100.0, 3500.0, n_bands + 1)
-    band_masks = [(freqs >= edges[i]) & (freqs < edges[i + 1]) for i in range(n_bands)]
-    frames: list[np.ndarray] = []
-    for start in range(0, samples.size - n_fft + 1, hop):
-        seg = samples[start : start + n_fft] * window
-        spec = np.fft.rfft(seg)
-        pwr = spec.real * spec.real + spec.imag * spec.imag
-        vec = np.array([float(np.mean(pwr[m])) if np.any(m) else 0.0 for m in band_masks], dtype=np.float32)
-        vec = np.log10(np.maximum(vec, 1e-12))
-        vec -= float(np.mean(vec))
-        norm = float(np.linalg.norm(vec))
-        if norm > 1e-6: vec /= norm
-        frames.append(vec)
-    if not frames: return np.empty((0, n_bands), dtype=np.float32)
-    return np.vstack(frames)
+    weights = np.zeros((n_bands, freqs.size), dtype=np.float32)
+    for i in range(n_bands):
+        m = (freqs >= edges[i]) & (freqs < edges[i + 1])
+        cnt = int(np.sum(m))
+        if cnt > 0:
+            weights[i, m] = 1.0 / cnt
+    mat = np.log10(np.maximum(pwr @ weights.T, 1e-12))
+    mat -= np.mean(mat, axis=1, keepdims=True)
+    norms = np.linalg.norm(mat, axis=1, keepdims=True)
+    mask = norms > 1e-6
+    np.divide(mat, norms, out=mat, where=mask)
+    return mat
 
 def compare_audio_content(path_a: str | Path, path_b: str | Path, min_similarity: float = 0.75, max_duration_diff_s: float = 6.0, max_lag_frames: int = 10,) -> dict[str, Any]:
     pa, pb = Path(path_a), Path(path_b)

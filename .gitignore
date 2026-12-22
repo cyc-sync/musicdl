@@ -9,3 +9,5 @@ __pycache__/
 .pytest_cache/
 dist/
 .workbuddy-ai/
+# Native macOS Swift build outputs
+native_app/.build/
