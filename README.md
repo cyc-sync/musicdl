@@ -4,7 +4,7 @@ macOS 原生曲库、播放和音频体检工具。SwiftUI 负责桌面界面，
 
 ## 打开应用
 
-在「应用程序」中双击 MusicDL。独立版适用于 Apple 芯片 Mac，最低系统版本为 macOS 14。应用已内置 Python、音频解码库及后端，无需安装开发工具或保留项目目录。从 [GitHub Releases](https://github.com/cyc-sync/musicdl/releases/latest) 下载 macOS arm64 压缩包，解压后将整个 MusicDL.app 拖入「应用程序」即可。升级前先退出应用。
+在「应用程序」中双击 MusicDL。独立版适用于 Apple 芯片 Mac，最低系统版本为 macOS 14。应用已内置 Python、音频解码库及后端，无需安装开发工具或保留项目目录。从 [GitHub Releases](https://github.com/cyc-sync/musicdl/releases/latest) 下载 macOS arm64 发行附件。分段磁盘映像需要将全部 .dmg 和 .dmgpart 放在同一目录，双击 .dmg 打开。将 MusicDL.app 拖入「应用程序」即可。升级前先退出应用。
 
 首次使用请连接存储设备，进入「全部歌曲」，按 ⌘R 扫描曲库。底部显示当前存储状态，点击已连接的磁盘名称可在访达打开目录。
 
