@@ -11,10 +11,11 @@ from urllib.parse import unquote, urlparse
 
 import httpx
 from bs4 import BeautifulSoup
-from mutagen import File as MutagenFile
+from .transfer import transfer
 
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_BIN = PROJECT_ROOT / "bin" / "music-dl"
+from .storage_utils import PROJECT_ROOT, RESOURCE_ROOT
+
+DEFAULT_BIN = RESOURCE_ROOT / "bin" / "music-dl"
 DEFAULT_LOG = PROJECT_ROOT / "data" / "server.log"
 DEFAULT_PORT = 8080
 DEFAULT_BASE_URL = f"http://127.0.0.1:{DEFAULT_PORT}/music"
@@ -267,7 +268,7 @@ class MusicDLClient:
         pool.sort(key=lambda x: (0 if x["preview_only"] else 1, x["quality_tier"], x["bitrate_kbps"], x["size_mb"], x["match_score"],), reverse=True,)
         return {"query": query, "best": pool[0] if pool else None, "checked_count": len(checked), "usable_count": len(usable), "candidates": pool[:10] if pool else checked[:10],}
 
-    def download(self, song: dict[str, Any], dest_dir: str | Path, filename: str | None = None, embed: bool = True, progress_cb: Any | None = None,) -> Path:
+    def download(self, song: dict[str, Any], dest_dir: str | Path, filename: str | None = None, embed: bool = True, progress_cb: Any | None = None, before_publish: Any | None = None,) -> Path:
         self.ensure_server()
         dest = Path(dest_dir)
         dest.mkdir(parents=True, exist_ok=True)
@@ -282,72 +283,9 @@ class MusicDLClient:
         if embed: params["embed"] = "1"
         if song.get("extra"): params["extra"] = json.dumps(song["extra"], separators=(",", ":"), ensure_ascii=False)
         fallback_ext_hint = song.get("ext") or _ext_from_url(str((song.get("inspect") or {}).get("url") or "")) or ".mp3"
-        if filename: hint_target = dest / f"{_sanitize_filename(Path(filename).stem)}{fallback_ext_hint}"
-        else:
-            base_hint = f"{song.get('artist', '')} - {song.get('name', '')}".strip(" -")
-            hint_target = dest / f"{_sanitize_filename(base_hint)}{fallback_ext_hint}"
-        hint_part = hint_target.with_suffix(hint_target.suffix + ".part")
-        existing_size = hint_part.stat().st_size if hint_part.exists() else 0
-        req_headers: dict[str, str] = {}
-        if existing_size > 0: req_headers["Range"] = f"bytes={existing_size}-"
-        timeout = httpx.Timeout(connect=15.0, read=30.0, write=30.0, pool=15.0)
-        with httpx.Client(timeout=timeout, follow_redirects=True) as client:
-            with client.stream("GET", f"{self.base_url}/download", params=params, headers=req_headers) as r:
-                r.raise_for_status()
-                cl = r.headers.get("content-length")
-                expected_total: int | None = None
-                if cl:
-                    try:
-                        val = int(cl)
-                        if val > 0: expected_total = val
-                    except ValueError: expected_total = None
-                ct = r.headers.get("content-type", "")
-                cd = r.headers.get("content-disposition", "")
-                fallback_ext = song.get("ext") or _ext_from_url(str((song.get("inspect") or {}).get("url") or "")) or ".mp3"
-                ext = _ext_from_content_type_or_cd(ct, cd, fallback=fallback_ext)
-                if filename:
-                    stem = Path(filename).stem
-                    target = dest / f"{_sanitize_filename(stem)}{ext}"
-                else:
-                    base = f"{song.get('artist', '')} - {song.get('name', '')}".strip(" -")
-                    target = dest / f"{_sanitize_filename(base)}{ext}"
-                part = target.with_suffix(target.suffix + ".part")
-                resumed = (r.status_code == 206 and existing_size > 0 and part == hint_part and part.exists())
-                # Verify Content-Range header for resumed downloads (if present)
-                if resumed:
-                    cr = r.headers.get("content-range")
-                    if cr is not None and not cr.startswith(f"bytes {existing_size}-"):
-                        resumed = False
-                if resumed:
-                    total = existing_size
-                    if expected_total is not None: expected_total = existing_size + expected_total
-                    mode = "ab"
-                else:
-                    total = 0
-                    mode = "wb"
-                if progress_cb is not None: progress_cb(total, expected_total)
-                new_bytes = 0
-                try:
-                    with open(part, mode) as fp:
-                        for chunk in r.iter_bytes(chunk_size=65536):
-                            if chunk:
-                                fp.write(chunk)
-                                total += len(chunk)
-                                new_bytes += len(chunk)
-                                if progress_cb is not None: progress_cb(total, expected_total)
-                except Exception:
-                    part.unlink(missing_ok=True)
-                    raise
-        if total < 10_000 or (resumed and new_bytes == 0 and expected_total is not None and total < expected_total):
-            part.unlink(missing_ok=True)
-            raise RuntimeError(f"Downloaded file too small ({total} bytes); likely failed or blocked")
-        try:
-            audio = MutagenFile(str(part))
-        except Exception:
-            part.unlink(missing_ok=True)
-            raise
-        if audio is None or getattr(audio, "info", None) is None:
-            part.unlink(missing_ok=True)
-            raise RuntimeError(f"Downloaded file is not a valid audio stream ({target.name})")
-        part.replace(target)
-        return target
+        base = Path(filename).stem if filename else f"{song.get('artist', '')} - {song.get('name', '')}".strip(" -")
+        stem = _sanitize_filename(base).lstrip(".") or "track"
+        return transfer(dest, stem, f"{self.base_url}/download", params=params, headers={}, cookies=None,
+                        extension=lambda h: _ext_from_content_type_or_cd(
+                            h.get("content-type", ""), h.get("content-disposition", ""), fallback_ext_hint),
+                        minimum=10_000, progress=progress_cb, before_publish=before_publish)

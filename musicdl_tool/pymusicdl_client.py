@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-from mutagen import File as MutagenFile
+from .transfer import transfer
 
 from .client import PROJECT_ROOT, _norm_text, _parse_size_mb, _sanitize_filename
 
@@ -169,7 +169,7 @@ class PyMusicDLClient:
         headers.setdefault("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36")
         cookies = song.get("cookies") or None
         try:
-            with httpx.Client(timeout=timeout, follow_redirects=True, verify=False) as client:
+            with httpx.Client(timeout=timeout, follow_redirects=True, verify=True) as client:
                 r = client.head(url, headers=headers, cookies=cookies)
                 if 200 <= r.status_code < 400: return True
                 r2 = client.get(url, headers={**headers, "Range": "bytes=0-0"}, cookies=cookies)
@@ -231,76 +231,15 @@ class PyMusicDLClient:
             "candidates": rank_pool[:10],
         }
 
-    def download(self, song: dict[str, Any], dest_dir: str | Path, filename: str | None = None, progress_cb: Any | None = None,) -> Path:
+    def download(self, song: dict[str, Any], dest_dir: str | Path, filename: str | None = None, progress_cb: Any | None = None, before_publish: Any | None = None,) -> Path:
         url = song.get("download_url") or ""
         if not url: raise ValueError("Song candidate has no download_url")
         dest = Path(dest_dir)
         dest.mkdir(parents=True, exist_ok=True)
         ext = _ext_with_dot(song.get("ext")) or ".flac"
-        if filename:
-            stem = Path(filename).stem
-            target = dest / f"{_sanitize_filename(stem)}{ext}"
-        else:
-            base = f"{song.get('artist', '')} - {song.get('name', '')}".strip(" -")
-            target = dest / f"{_sanitize_filename(base)}{ext}"
-        part = target.with_suffix(target.suffix + ".part")
+        base = Path(filename).stem if filename else f"{song.get('artist', '')} - {song.get('name', '')}".strip(" -")
+        stem = _sanitize_filename(base).lstrip(".") or "track"
         headers = dict(song.get("headers") or {})
         headers.setdefault("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36")
-        existing_size = part.stat().st_size if part.exists() else 0
-        if existing_size > 0: headers["Range"] = f"bytes={existing_size}-"
-        cookies = song.get("cookies") or None
-        timeout = httpx.Timeout(connect=15.0, read=30.0, write=30.0, pool=15.0)
-        total = 0
-        with httpx.Client(timeout=timeout, follow_redirects=True, verify=False) as client:
-            with client.stream("GET", url, headers=headers, cookies=cookies) as r:
-                r.raise_for_status()
-                cl = r.headers.get("content-length")
-                expected_total: int | None = None
-                if cl:
-                    try:
-                        val = int(cl)
-                        if val > 0: expected_total = val
-                    except ValueError: expected_total = None
-                resumed = r.status_code == 206 and existing_size > 0
-                if resumed:
-                    cr = r.headers.get("content-range")
-                    if cr is not None and not cr.startswith(f"bytes {existing_size}-"):
-                        resumed = False
-                if resumed:
-                    total = existing_size
-                    if expected_total is not None: expected_total = existing_size + expected_total
-                    mode = "ab"
-                else:
-                    total = 0
-                    mode = "wb"
-                if expected_total is None:
-                    fs_bytes = song.get("file_size_bytes")
-                    if fs_bytes:
-                        try:
-                            val = int(fs_bytes)
-                            if val > 0: expected_total = val
-                        except (TypeError, ValueError): expected_total = None
-                if progress_cb is not None: progress_cb(total, expected_total)
-                try:
-                    with open(part, mode) as fp:
-                        for chunk in r.iter_bytes(chunk_size=131072):
-                            if chunk:
-                                fp.write(chunk)
-                                total += len(chunk)
-                                if progress_cb is not None: progress_cb(total, expected_total)
-                except Exception:
-                    part.unlink(missing_ok=True)
-                    raise
-        if total < 50_000:
-            part.unlink(missing_ok=True)
-            raise RuntimeError(f"Downloaded file too small ({total} bytes); likely blocked or invalid")
-        try:
-            audio = MutagenFile(str(part))
-        except Exception:
-            part.unlink(missing_ok=True)
-            raise
-        if audio is None or getattr(audio, "info", None) is None:
-            part.unlink(missing_ok=True)
-            raise RuntimeError(f"Downloaded file is not a valid audio file ({target.name})")
-        part.replace(target)
-        return target
+        return transfer(dest, stem, url, params={}, headers=headers, cookies=song.get("cookies") or None,
+                        extension=lambda _: ext, minimum=50_000, progress=progress_cb, before_publish=before_publish)

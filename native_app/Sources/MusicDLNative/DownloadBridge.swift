@@ -11,15 +11,10 @@ final class DownloadBridge: @unchecked Sendable {
     init(projectRoot: URL, musicDir: URL) {
         self.projectRoot = projectRoot
         self.musicDir = musicDir
-        let venv = projectRoot.appendingPathComponent(".venv/bin/python")
-        if FileManager.default.isExecutableFile(atPath: venv.path) {
-            self.pythonURL = venv
-        } else {
-            self.pythonURL = URL(fileURLWithPath: "/opt/homebrew/bin/python3.12")
-        }
+        self.pythonURL = LibraryStore.interpreter(at: projectRoot)
     }
 
-    func search(query: String, sources: [String] = []) async throws -> [SearchResultItem] {
+    func search(query: String, sources: [String] = []) async throws -> (items: [SearchResultItem], warnings: [String]) {
         var args = ["-m", "musicdl_tool.native_bridge", "search", query]
         if !sources.isEmpty {
             args += ["--sources", sources.joined(separator: ",")]
@@ -32,7 +27,7 @@ final class DownloadBridge: @unchecked Sendable {
             throw BridgeError.remoteError((json["error"] as? String) ?? "搜索失败")
         }
         let rawItems = (json["items"] as? [[String: Any]]) ?? []
-        return rawItems.compactMap { dict -> SearchResultItem? in
+        let items = rawItems.compactMap { dict -> SearchResultItem? in
             guard let id = dict["id"] as? String else { return nil }
             let rawData = (try? JSONSerialization.data(withJSONObject: dict)) ?? Data()
             let rawStr = String(data: rawData, encoding: .utf8) ?? "{}"
@@ -49,6 +44,7 @@ final class DownloadBridge: @unchecked Sendable {
                 rawJSON: rawStr
             )
         }
+        return (items, json["errors"] as? [String] ?? [])
     }
 
     func download(
@@ -56,8 +52,9 @@ final class DownloadBridge: @unchecked Sendable {
         subdir: String = "单曲",
         verifyLossless: Bool = true,
         onProgress: @escaping @Sendable (Int) -> Void,
+        onSaving: @escaping @Sendable () -> Void,
         onVerifying: @escaping @Sendable () -> Void
-    ) async throws -> (path: String, losslessVerdict: String?) {
+    ) async throws -> (path: String, losslessVerdict: String?, warnings: [String]) {
         let dest = subdir.isEmpty ? musicDir : musicDir.appendingPathComponent(subdir)
         var args = [
             "-m", "musicdl_tool.native_bridge",
@@ -67,90 +64,18 @@ final class DownloadBridge: @unchecked Sendable {
         ]
         if verifyLossless { args.append("--verify-lossless") }
 
-        return try await withCheckedThrowingContinuation { cont in
-            DispatchQueue.global(qos: .userInitiated).async {
-                let proc = Process()
-                proc.executableURL = self.pythonURL
-                proc.currentDirectoryURL = self.projectRoot
-                proc.arguments = args
-                var env = ProcessInfo.processInfo.environment
-                env["PYTHONPATH"] = self.projectRoot.path
-                proc.environment = env
-
-                let outPipe = Pipe()
-                let errPipe = Pipe()
-                proc.standardOutput = outPipe
-                proc.standardError = errPipe
-
-                if let stdinData = item.rawJSON.data(using: .utf8) {
-                    let inPipe = Pipe()
-                    proc.standardInput = inPipe
-                    inPipe.fileHandleForWriting.write(stdinData)
-                    try? inPipe.fileHandleForWriting.close()
-                }
-
-                let bufLock = NSLock()
-                var lineBuffer = Data()
-                var finalPath: String?
-                var finalVerdict: String?
-                var lastError: String?
-
-                func handleLine(_ lineData: Data) {
-                    guard let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any] else { return }
-                    let ev = (obj["event"] as? String) ?? ""
-                    if ev == "progress", let pct = obj["percent"] as? Int {
-                        onProgress(pct)
-                    } else if ev == "verifying" {
-                        onVerifying()
-                    } else if ev == "done" {
-                        finalPath = obj["path"] as? String
-                        finalVerdict = obj["lossless_verdict"] as? String
-                    } else if ev == "error" || (obj["ok"] as? Bool) == false {
-                        lastError = obj["error"] as? String
-                    }
-                }
-
-                outPipe.fileHandleForReading.readabilityHandler = { fh in
-                    let chunk = fh.availableData
-                    guard !chunk.isEmpty else { return }
-                    bufLock.lock()
-                    lineBuffer.append(chunk)
-                    while let nl = lineBuffer.firstIndex(of: 0x0A) {
-                        let line = lineBuffer.prefix(upTo: nl)
-                        lineBuffer.removeSubrange(...nl)
-                        handleLine(Data(line))
-                    }
-                    bufLock.unlock()
-                }
-
-                do {
-                    try proc.run()
-                    proc.waitUntilExit()
-                    outPipe.fileHandleForReading.readabilityHandler = nil
-                    let tail = outPipe.fileHandleForReading.readDataToEndOfFile()
-                    bufLock.lock()
-                    lineBuffer.append(tail)
-                    if !lineBuffer.isEmpty {
-                        for sub in lineBuffer.split(separator: 0x0A) {
-                            handleLine(Data(sub))
-                        }
-                    }
-                    bufLock.unlock()
-
-                    if let path = finalPath, !path.isEmpty {
-                        cont.resume(returning: (path, finalVerdict))
-                    } else {
-                        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-                        let errStr = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
-                        let msg = lastError ?? (errStr?.isEmpty == false ? errStr! : "下载失败 (exit \(proc.terminationStatus))")
-                        cont.resume(throwing: BridgeError.remoteError(msg))
-                    }
-                } catch {
-                    outPipe.fileHandleForReading.readabilityHandler = nil
-                    cont.resume(throwing: error)
-                }
+        let data = try await runPython(arguments: args, stdinData: Data(item.rawJSON.utf8)) { event in
+            switch event["event"] as? String {
+            case "progress": onProgress(event["percent"] as? Int ?? 0)
+            case "saving": onSaving()
+            case "verifying": onVerifying()
+            default: break
             }
         }
+        guard let result = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              result["event"] as? String == "done", let path = result["path"] as? String, !path.isEmpty
+        else { throw BridgeError.invalidOutput }
+        return (path, result["lossless_verdict"] as? String, result["warnings"] as? [String] ?? [])
     }
 
     func syncLibrary(force: Bool = false) async throws {
@@ -178,45 +103,117 @@ final class DownloadBridge: @unchecked Sendable {
         return 0
     }
 
-    private func runPython(arguments: [String], stdinData: Data?) async throws -> Data {
-        try await withCheckedThrowingContinuation { cont in
-            DispatchQueue.global(qos: .userInitiated).async {
-                let proc = Process()
-                proc.executableURL = self.pythonURL
-                proc.currentDirectoryURL = self.projectRoot
-                proc.arguments = arguments
-                var env = ProcessInfo.processInfo.environment
-                env["PYTHONPATH"] = self.projectRoot.path
-                proc.environment = env
+    // Serialize cancellation against launch, including cancellation while waiting for a worker.
+    private final class Worker: @unchecked Sendable {
+        let process = Process()
+        private let lock = NSLock()
+        private var cancelled = false
 
-                let outPipe = Pipe()
-                let errPipe = Pipe()
-                proc.standardOutput = outPipe
-                proc.standardError = errPipe
+        func launch() throws {
+            lock.lock()
+            defer { lock.unlock() }
+            if cancelled { throw CancellationError() }
+            try process.run()
+        }
 
-                if let stdinData {
-                    let inPipe = Pipe()
-                    proc.standardInput = inPipe
-                    inPipe.fileHandleForWriting.write(stdinData)
-                    try? inPipe.fileHandleForWriting.close()
-                }
+        func stop() {
+            lock.lock()
+            defer { lock.unlock() }
+            cancelled = true
+            if process.isRunning { process.terminate() }
+        }
+    }
 
-                do {
-                    try proc.run()
-                    let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-                    let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-                    proc.waitUntilExit()
-                    if proc.terminationStatus != 0 && outData.isEmpty {
-                        let msg = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
-                        cont.resume(throwing: BridgeError.remoteError(msg?.isEmpty == false ? msg! : "Python 退出码 \(proc.terminationStatus)"))
-                        return
+    func runPython(arguments: [String], stdinData: Data?,
+                           onEvent: (@Sendable ([String: Any]) -> Void)? = nil) async throws -> Data {
+        let worker = Worker()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    do {
+                        let result = try self.execute(worker, arguments, stdinData, onEvent)
+                        continuation.resume(returning: result)
+                    } catch {
+                        continuation.resume(throwing: error)
                     }
-                    cont.resume(returning: outData)
-                } catch {
-                    cont.resume(throwing: error)
                 }
             }
+        } onCancel: { worker.stop() }
+    }
+
+    private final class Diagnostics: @unchecked Sendable {
+        let ready = DispatchSemaphore(value: 0)
+        private(set) var data = Data()
+        func finish(_ tail: Data) {
+            data = tail
+            ready.signal()
         }
+    }
+
+    private func execute(_ worker: Worker, _ arguments: [String], _ input: Data?,
+                         _ onEvent: (@Sendable ([String: Any]) -> Void)?) throws -> Data {
+        guard FileManager.default.isExecutableFile(atPath: pythonURL.path) else {
+            throw BridgeError.remoteError("找不到运行环境，请重新安装完整的 MusicDL 应用")
+        }
+        let proc = worker.process
+        try LibraryStore.configureWorker(proc, root: projectRoot, arguments: arguments)
+        let out = Pipe(), err = Pipe(), stdin = Pipe()
+        proc.standardOutput = out
+        proc.standardError = err
+        proc.standardInput = stdin
+        try worker.launch()
+        // Drain both streams while stdin is written. Keep only the tail of diagnostic output.
+        let diagnostics = Diagnostics()
+        DispatchQueue.global().async {
+            var tail = Data()
+            while true {
+                let bytes = err.fileHandleForReading.availableData
+                if bytes.isEmpty { diagnostics.finish(tail); return }
+                tail.append(bytes)
+                if tail.count > 8192 { tail.removeFirst(tail.count - 8192) }
+            }
+        }
+        DispatchQueue.global().async {
+            let writer = stdin.fileHandleForWriting
+            defer { try? writer.close() }
+            if let input {
+                _ = fcntl(writer.fileDescriptor, F_SETNOSIGPIPE, 1)
+                try? writer.write(contentsOf: input)
+            }
+        }
+        var buffer = Data(), result = Data()
+        var failure: String?
+        func consume(_ line: Data) {
+            guard let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { return }
+            onEvent?(obj)
+            if obj["ok"] as? Bool == false || obj["event"] as? String == "error" {
+                failure = obj["error"] as? String ?? "操作失败"
+            } else if obj["ok"] as? Bool == true {
+                result = line
+            }
+        }
+        while true {
+            let chunk = out.fileHandleForReading.availableData
+            if chunk.isEmpty { break }
+            // Search each chunk once. A large library report can span thousands of chunks.
+            var start = chunk.startIndex
+            for newline in chunk.indices where chunk[newline] == 10 {
+                buffer.append(chunk[start..<newline])
+                consume(buffer)
+                buffer = Data()
+                start = chunk.index(after: newline)
+            }
+            buffer.append(chunk[start...])
+        }
+        if !buffer.isEmpty { consume(buffer) }
+        proc.waitUntilExit()
+        diagnostics.ready.wait()
+        if let failure { throw BridgeError.remoteError(failure) }
+        guard proc.terminationStatus == 0, !result.isEmpty else {
+            let message = String(decoding: diagnostics.data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            throw BridgeError.remoteError(message.isEmpty ? "Python 未返回结果 (\(proc.terminationStatus))" : message)
+        }
+        return result
     }
 
     enum BridgeError: LocalizedError {

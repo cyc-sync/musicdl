@@ -107,7 +107,7 @@ enum SmartPlaylistKind: String, CaseIterable, Hashable {
     var title: String {
         switch self {
         case .hires: return "Hi-Res 高解析"
-        case .trueLossless: return "已验证真无损"
+        case .trueLossless: return "频谱未见明显截频"
         case .suspectFake: return "疑似假无损"
         case .recentAdded: return "最近入库 Top 50"
         }
@@ -182,6 +182,7 @@ struct PlaybackSnapshot: Codable {
     var playlistId: String? = nil
     var playMode: String = "sequence"
     var position: Double = 0.0
+    var history: [String]? = nil
 
     enum CodingKeys: String, CodingKey {
         case queue
@@ -189,7 +190,7 @@ struct PlaybackSnapshot: Codable {
         case currentFile = "current_file"
         case playlistId = "playlist_id"
         case playMode = "play_mode"
-        case position
+        case position, history
     }
 }
 
@@ -242,6 +243,23 @@ enum ReplayGainMode: String, CaseIterable, Codable {
 }
 
 struct DSPSettings: Codable, Equatable {
+    // Optional so snapshots written by earlier versions still decode.
+    var directMode: Bool? = nil
+    var effective: DSPSettings {
+        var result = self
+        if directMode == true {
+            result.eqEnabled = false
+            result.replaygainMode = "off"
+            result.resampleEnabled = false
+        }
+        return result
+    }
+
+    func outputRate(source: Double) -> Double {
+        guard directMode != true, !autoSwitchRate, resampleEnabled, targetSampleRate >= 44100 else { return source }
+        return Double(targetSampleRate)
+    }
+
     var deviceName: String = ""
     var resampleEnabled: Bool = false
     var targetSampleRate: Int = 96000
@@ -259,6 +277,7 @@ struct DSPSettings: Codable, Equatable {
     var playMode: String = "sequence"
 
     enum CodingKeys: String, CodingKey {
+        case directMode = "direct_mode"
         case deviceName = "device_name"
         case resampleEnabled = "resample_enabled"
         case targetSampleRate = "target_sample_rate"
@@ -292,7 +311,7 @@ struct DSPSettings: Codable, Equatable {
     static let eqBands: [Double] = [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000]
     static let eqBandLabels: [String] = ["31", "62", "125", "250", "500", "1k", "2k", "4k", "8k", "16k"]
     static let sampleRateOptions: [Int] = [44100, 48000, 88200, 96000, 176400, 192000]
-    static let bufferMsOptions: [Int] = [60, 100, 200, 350, 500]
+    static let bufferMsOptions: [Int] = [60, 80, 100, 200, 350, 500]
     static let availableSources: [(id: String, label: String)] = [
         ("netease", "网易云"),
         ("qq", "QQ音乐"),
@@ -336,6 +355,7 @@ struct SearchResultItem: Identifiable, Hashable {
 
 struct DownloadJob: Identifiable {
     enum Status: Equatable {
+        case queued, paused, cancelled, saving
         case downloading(Int)
         case verifying
         case done(String, String?)
@@ -345,5 +365,43 @@ struct DownloadJob: Identifiable {
     let title: String
     let artist: String
     let source: String
-    var status: Status
+    let subdir: String
+    let verify: Bool
+    var item: SearchResultItem?
+    var warnings: [String] = []
+    var status: Status = .queued
+}
+
+struct PlaybackFormat: Equatable {
+    let source: Int
+    let output: Int
+    let deviceRate: Int?
+    let deviceID: UInt32
+    let exclusive: Bool
+    let viaPython: Bool
+}
+
+enum QueueNavigation {
+    static func next(_ queue: [Track], from index: Int, mode: PlayMode) -> Int? {
+        guard queue.indices.contains(index) else { return nil }
+        switch mode {
+        case .sequence: return index + 1 < queue.count ? index + 1 : nil
+        case .repeatOne: return index
+        case .repeatAll: return (index + 1) % queue.count
+        case .shuffle:
+            let otherSongs = queue.indices.filter { queue[$0].file != queue[index].file }
+            return otherSongs.randomElement() ?? (index + 1) % queue.count
+        }
+    }
+
+    static func restore(_ snapshot: PlaybackSnapshot, tracks: [String: Track]) -> ([Track], Int) {
+        let entries = snapshot.queue.enumerated().compactMap { offset, file in
+            tracks[file].map { (offset, $0) }
+        }
+        let index = entries.firstIndex { $0.0 == snapshot.queueIndex &&
+            (snapshot.currentFile == nil || $0.1.file == snapshot.currentFile) }
+            ?? entries.firstIndex { $0.1.file == snapshot.currentFile }
+            ?? entries.firstIndex { $0.0 >= snapshot.queueIndex } ?? 0
+        return (entries.map { $0.1 }, index)
+    }
 }

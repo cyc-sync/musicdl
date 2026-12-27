@@ -14,6 +14,8 @@ final class AudioEngine {
     var onError: ((String) -> Void)?
 
     // Remote media-key callbacks
+    var onFormat: ((PlaybackFormat) -> Void)?
+    var onRemotePlayback: ((Bool) -> Void)?
     var onRemoteNext: (() -> Void)?
     var onRemotePrevious: (() -> Void)?
 
@@ -51,29 +53,32 @@ final class AudioEngine {
     private var isStopping: Bool = false
     private var eofReached: Bool = false
     private var finishedNotified: Bool = false
+    private var activeGeneration: UInt64 = 0
+    private var preloadRevision: UInt64 = 0
+    private var pendingAudioBuffers = 0
+    private var sourceHz = 0
+    private var outputDevice: AudioDeviceID = 0
+    private var usingPipe = false
+    private var preloadedSourceHz = 0
     private var playGeneration: UInt64 = 0
 
     private var hoggedDeviceID: AudioDeviceID = AudioDeviceID(kAudioObjectUnknown)
     private let projectRoot: URL
-    private var pythonExecutable: URL
 
     private var bufferCount: Int = 4
     private var framesPerBuffer: UInt32 = 1024
     private var timer: DispatchSourceTimer?
 
-    init(projectRoot: URL) {
+    private let systemMedia: Bool
+
+    init(projectRoot: URL, systemMedia: Bool = true) {
+        self.systemMedia = systemMedia
         self.projectRoot = projectRoot
-        let venvPy = projectRoot.appendingPathComponent(".venv/bin/python")
-        if FileManager.default.isExecutableFile(atPath: venvPy.path) {
-            self.pythonExecutable = venvPy
-        } else {
-            self.pythonExecutable = URL(fileURLWithPath: "/opt/homebrew/bin/python3.12")
-        }
-        setupRemoteCommands()
+        if systemMedia { setupRemoteCommands() }
     }
 
     deinit {
-        stop()
+        teardownQueueOnly()
     }
 
     var isPlaying: Bool {
@@ -88,6 +93,7 @@ final class AudioEngine {
 
     func clearPreloadedNext() {
         decoderLock.lock()
+        preloadRevision &+= 1
         if let ef = preloadedExt { ExtAudioFileDispose(ef) }
         preloadedExt = nil
         preloadedTrack = nil
@@ -101,6 +107,7 @@ final class AudioEngine {
     func preloadNext(track: Track, url: URL, settings: DSPSettings, replayGainDb: Double) {
         guard settings.gaplessEnabled else { return }
         decoderLock.lock()
+        let revision = preloadRevision
         if preloadedTrack?.file == track.file && preloadedExt != nil {
             decoderLock.unlock()
             return
@@ -125,8 +132,8 @@ final class AudioEngine {
                fileASBD.mSampleRate > 0 {
                 srcRate = fileASBD.mSampleRate
             }
-            // If bit-perfect auto-switch requires a different rate, skip gapless pre-open
-            if settings.autoSwitchRate && abs(srcRate - targetRate) > 1.0 {
+            // Do not silently resample the next song to the previous song’s rate.
+            if abs(settings.outputRate(source: srcRate) - targetRate) > 1.0 {
                 ExtAudioFileDispose(ef)
                 return
             }
@@ -162,6 +169,12 @@ final class AudioEngine {
             }
 
             self.decoderLock.lock()
+            guard self.preloadRevision == revision else {
+                self.decoderLock.unlock()
+                ExtAudioFileDispose(ef)
+                return
+            }
+            self.preloadedSourceHz = Int(srcRate)
             if let old = self.preloadedExt { ExtAudioFileDispose(old) }
             self.preloadedExt = ef
             self.preloadedTrack = track
@@ -218,8 +231,13 @@ final class AudioEngine {
     ) {
         let fadeStart = CFAbsoluteTimeGetCurrent()
 
+        guard isCurrent(gen) else { return }
         let targetDev = CoreAudioHAL.findDevice(named: settings.deviceName)
         let devID = targetDev?.id ?? CoreAudioHAL.defaultOutputDeviceID()
+        guard settings.deviceName.isEmpty || targetDev?.name == settings.deviceName else {
+            fail(gen, "所选输出设备已断开，请重新选择设备")
+            return
+        }
         let desiredUID = targetDev?.uid ?? ""
 
         var openedExt: ExtAudioFileRef?
@@ -251,14 +269,9 @@ final class AudioEngine {
             return
         }
 
-        let outputRate: Double
+        let outputRate = settings.outputRate(source: sourceRate)
         if settings.autoSwitchRate {
             CoreAudioHAL.setNominalSampleRate(devID, rate: sourceRate)
-            outputRate = sourceRate
-        } else if settings.resampleEnabled && settings.targetSampleRate >= 44100 {
-            outputRate = Double(settings.targetSampleRate)
-        } else {
-            outputRate = sourceRate
         }
 
         var clientASBD = AudioStreamBasicDescription(
@@ -286,21 +299,21 @@ final class AudioEngine {
             )
             if setSt != noErr {
                 ExtAudioFileDispose(ef)
-                DispatchQueue.main.async { [weak self] in
-                    self?.onError?("无法初始化音频格式转换 (\(setSt))")
-                }
+                fail(gen, "无法初始化音频格式转换 (\(setSt))")
                 return
             }
             if startAt > 0.0 {
                 let seekFrame = Int64(startAt * sourceRate)
-                _ = ExtAudioFileSeek(ef, seekFrame)
+                guard ExtAudioFileSeek(ef, seekFrame) == noErr else {
+                    ExtAudioFileDispose(ef)
+                    fail(gen, "无法跳转到指定位置")
+                    return
+                }
             }
             newExt = ef
         } else {
             guard let (proc, fh) = makePCMPipe(url: url, sampleRate: Int(outputRate), seekSeconds: startAt) else {
-                DispatchQueue.main.async { [weak self] in
-                    self?.onError?("无法解码音频文件: \(url.lastPathComponent)")
-                }
+                fail(gen, "无法解码音频文件: \(url.lastPathComponent)")
                 return
             }
             newPipeProc = proc
@@ -325,14 +338,19 @@ final class AudioEngine {
 
         let desiredBufferMs = max(50, min(500, settings.bufferMs))
         let canReuseQueue = (audioQueue != nil)
+            && !eofReached && !isPausedFlag && startAt == 0 && currentURL != url
+            && outputDevice == devID
             && !isStopping
             && abs(activeSampleRate - outputRate) < 1.0
             && activeDeviceUID == desiredUID
             && activeExclusive == settings.exclusiveMode
             && activeBufferMs == desiredBufferMs
 
-        if canReuseQueue, let existingQ = audioQueue {
-            let wasPaused = isPausedFlag
+        activeGeneration = gen
+        outputDevice = devID
+        sourceHz = Int(sourceRate)
+        usingPipe = newPipeProc != nil
+        if canReuseQueue {
             currentTrack = track
             currentURL = url
             currentSampleRate = outputRate
@@ -358,13 +376,11 @@ final class AudioEngine {
             decoderLock.unlock()
 
             dsp.configure(sampleRate: outputRate, settings: settings, replayGainDb: replayGainDb, startFadeIn: true)
-            if wasPaused {
-                _ = AudioQueueStart(existingQ, nil)
-            }
 
             startProgressTimer()
             updateNowPlaying(track: track, isPlaying: true, elapsed: startAt)
             DispatchQueue.main.async { [weak self] in
+                guard self?.isCurrent(gen) == true else { return }
                 self?.onStateChanged?(true)
             }
             return
@@ -387,6 +403,7 @@ final class AudioEngine {
 
         stateLock.lock()
         isStopping = false
+        pendingAudioBuffers = 0
         isPausedFlag = false
         eofReached = false
         finishedNotified = false
@@ -418,10 +435,7 @@ final class AudioEngine {
             &queue
         )
         guard qStatus == noErr, let q = queue else {
-            teardownQueueOnly()
-            DispatchQueue.main.async { [weak self] in
-                self?.onError?("CoreAudio AudioQueue 创建失败 (\(qStatus))")
-            }
+            fail(gen, "CoreAudio AudioQueue 创建失败 (\(qStatus))")
             return
         }
 
@@ -429,12 +443,17 @@ final class AudioEngine {
             let cfUID: CFString = dev.uid as CFString
             var uidRef = Unmanaged.passRetained(cfUID)
             defer { uidRef.release() }
-            _ = AudioQueueSetProperty(
+            let selected = AudioQueueSetProperty(
                 q,
                 kAudioQueueProperty_CurrentDevice,
                 &uidRef,
                 UInt32(MemoryLayout<Unmanaged<CFString>>.size)
             )
+            guard selected == noErr else {
+                AudioQueueDispose(q, true)
+                fail(gen, "无法使用所选音频设备")
+                return
+            }
         }
 
         stateLock.lock()
@@ -453,12 +472,15 @@ final class AudioEngine {
             }
         }
 
+        stateLock.lock()
+        let hasAudio = pendingAudioBuffers > 0
+        let stillCurrent = gen == playGeneration
+        stateLock.unlock()
+        guard stillCurrent else { teardownQueueOnly(); return }
+        guard hasAudio else { fail(gen, "无法读取音频数据"); return }
         let startSt = AudioQueueStart(q, nil)
         if startSt != noErr {
-            teardownQueueOnly()
-            DispatchQueue.main.async { [weak self] in
-                self?.onError?("CoreAudio 启动播放失败 (\(startSt))")
-            }
+            fail(gen, "CoreAudio 启动播放失败 (\(startSt))")
             return
         }
 
@@ -469,7 +491,23 @@ final class AudioEngine {
         startProgressTimer()
         updateNowPlaying(track: track, isPlaying: true, elapsed: startAt)
         DispatchQueue.main.async { [weak self] in
+            guard self?.isCurrent(gen) == true else { return }
             self?.onStateChanged?(true)
+        }
+    }
+
+    private func isCurrent(_ generation: UInt64) -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return playGeneration == generation
+    }
+
+    private func fail(_ generation: UInt64, _ message: String) {
+        guard isCurrent(generation) else { return }
+        teardownQueueOnly()
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.isCurrent(generation) else { return }
+            self.onError?(message)
         }
     }
 
@@ -486,73 +524,70 @@ final class AudioEngine {
 
         guard wasPlaying, let q else { return }
         dsp.triggerFadeOut(durationMs: 12.0)
-        DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + 0.018) { [weak self] in
+        loaderQueue.asyncAfter(deadline: .now() + 0.018) { [weak self] in
             guard let self else { return }
             self.stateLock.lock()
-            let stillPaused = self.isPausedFlag && !self.isPlayingFlag && self.playGeneration == gen
+            let stillPaused = self.isPausedFlag && !self.isPlayingFlag && self.playGeneration == gen && self.audioQueue == q
             self.stateLock.unlock()
             if stillPaused {
-                AudioQueuePause(q)
+                if AudioQueuePause(q) != noErr { self.fail(gen, "无法暂停音频设备") }
             }
         }
         if let track {
             updateNowPlaying(track: track, isPlaying: false, elapsed: elapsed)
         }
         DispatchQueue.main.async { [weak self] in
+            guard self?.isCurrent(gen) == true else { return }
             self?.onStateChanged?(false)
         }
     }
 
     func resume() {
-        stateLock.lock()
-        let q = audioQueue
-        let wasPlaying = isPlayingFlag
-        let track = currentTrack
-        let elapsed = currentElapsedLocked()
-        stateLock.unlock()
-
-        guard !wasPlaying, let q else { return }
-        dsp.triggerFadeIn(durationMs: 15.0)
-        if AudioQueueStart(q, nil) == noErr {
-            stateLock.lock()
-            isPlayingFlag = true
-            isPausedFlag = false
-            stateLock.unlock()
-            if let track {
-                updateNowPlaying(track: track, isPlaying: true, elapsed: elapsed)
+        loaderQueue.async { [weak self] in
+            guard let self else { return }
+            self.stateLock.lock()
+            let q = self.audioQueue
+            let canResume = self.isPausedFlag && !self.isStopping && !self.isPlayingFlag
+            let track = self.currentTrack
+            let elapsed = self.currentElapsedLocked()
+            let gen = self.activeGeneration
+            self.stateLock.unlock()
+            guard canResume, let q, self.isCurrent(gen) else { return }
+            self.dsp.triggerFadeIn(durationMs: 15)
+            guard AudioQueueStart(q, nil) == noErr else {
+                self.fail(gen, "无法继续播放，请检查输出设备")
+                return
             }
-            DispatchQueue.main.async { [weak self] in
-                self?.onStateChanged?(true)
+            self.stateLock.lock()
+            self.isPlayingFlag = true
+            self.isPausedFlag = false
+            self.stateLock.unlock()
+            if let track { self.updateNowPlaying(track: track, isPlaying: true, elapsed: elapsed) }
+            DispatchQueue.main.async {
+                guard self.isCurrent(gen) else { return }
+                self.onStateChanged?(true)
             }
         }
-    }
-
-    func seek(to seconds: Double, settings: DSPSettings, replayGainDb: Double) {
-        stateLock.lock()
-        let track = currentTrack
-        let url = currentURL
-        let dur = currentDuration
-        stateLock.unlock()
-
-        guard let track, let url else { return }
-        let clamped = max(0.0, min(dur > 0 ? dur - 0.2 : seconds, seconds))
-        play(track: track, url: url, settings: settings, replayGainDb: replayGainDb, startAt: clamped)
     }
 
     func stop() {
-        clearPreloadedNext()
         stateLock.lock()
-        let wasPlaying = isPlayingFlag
         playGeneration &+= 1
+        let gen = playGeneration
+        isPlayingFlag = false
+        isStopping = true
         stateLock.unlock()
-
-        if wasPlaying {
-            dsp.triggerFadeOut(durationMs: 12.0)
-            Thread.sleep(forTimeInterval: 0.016)
-        }
-        teardownQueueOnly()
-        DispatchQueue.main.async { [weak self] in
-            self?.onStateChanged?(false)
+        loaderQueue.async { [weak self] in
+            guard let self else { return }
+            self.teardownQueueOnly()
+            DispatchQueue.main.async {
+                guard self.isCurrent(gen) else { return }
+                if self.systemMedia {
+                    MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+                    MPNowPlayingInfoCenter.default().playbackState = .stopped
+                }
+                self.onStateChanged?(false)
+            }
         }
     }
 
@@ -572,6 +607,7 @@ final class AudioEngine {
         hoggedDeviceID = AudioDeviceID(kAudioObjectUnknown)
         stateLock.unlock()
 
+        if let proc = pipeProcess, proc.isRunning { proc.terminate() }
         if let q {
             AudioQueueStop(q, true)
             AudioQueueDispose(q, true)
@@ -580,10 +616,7 @@ final class AudioEngine {
         decoderLock.lock()
         if let ef = extFile { ExtAudioFileDispose(ef); extFile = nil }
         if let fh = pipeHandle { try? fh.close(); pipeHandle = nil }
-        if let proc = pipeProcess {
-            if proc.isRunning { proc.terminate() }
-            pipeProcess = nil
-        }
+        pipeProcess = nil
         if let pef = preloadedExt { ExtAudioFileDispose(pef); preloadedExt = nil }
         preloadedTrack = nil
         preloadedURL = nil
@@ -600,12 +633,14 @@ final class AudioEngine {
     private static let audioQueueCallback: AudioQueueOutputCallback = { userData, queue, buffer in
         guard let userData else { return }
         let engine = Unmanaged<AudioEngine>.fromOpaque(userData).takeUnretainedValue()
-        engine.fillAndEnqueue(queue: queue, buffer: buffer)
+        engine.fillAndEnqueue(queue: queue, buffer: buffer, returned: true)
     }
 
-    private func fillAndEnqueue(queue: AudioQueueRef, buffer: AudioQueueBufferRef) {
+    private func fillAndEnqueue(queue: AudioQueueRef, buffer: AudioQueueBufferRef, returned: Bool = false) {
         stateLock.lock()
-        let stopping = isStopping
+        let stopping = isStopping || audioQueue != queue
+        let gen = activeGeneration
+        if returned && !stopping { pendingAudioBuffers = max(0, pendingAudioBuffers - 1) }
         let paused = isPausedFlag
         stateLock.unlock()
 
@@ -615,6 +650,9 @@ final class AudioEngine {
         let dstPtr = buffer.pointee.mAudioData.assumingMemoryBound(to: Float.self)
 
         if paused {
+            stateLock.lock()
+            pendingAudioBuffers += 1
+            stateLock.unlock()
             memset(buffer.pointee.mAudioData, 0, byteSize)
             buffer.pointee.mAudioDataByteSize = framesPerBuffer * 8
             AudioQueueEnqueueBuffer(queue, buffer, 0, nil)
@@ -623,6 +661,8 @@ final class AudioEngine {
 
         var readFrames: UInt32 = 0
         var transitionedTrack: (Track, Double)?
+        var processedFrames = 0
+        var readFailed = false
 
         decoderLock.lock()
         if let ef = extFile {
@@ -636,13 +676,16 @@ final class AudioEngine {
                 )
             )
             let st = ExtAudioFileRead(ef, &numFrames, &abl)
+            readFailed = st != noErr
             if st == noErr && numFrames > 0 {
                 readFrames = numFrames
             }
 
             // Sample-accurate Gapless Transition: if current track reached EOF and next track is pre-opened,
             // immediately swap in-callback and fill the remaining frames with zero silence gap!
-            if readFrames < framesPerBuffer, let nextEF = preloadedExt, let nextTrack = preloadedTrack {
+            if !readFailed, readFrames < framesPerBuffer, let nextEF = preloadedExt, let nextTrack = preloadedTrack {
+                processedFrames = Int(readFrames)
+                dsp.processInterleavedStereo(dstPtr, frameCount: processedFrames)
                 ExtAudioFileDispose(ef)
                 extFile = nextEF
                 preloadedExt = nil
@@ -672,6 +715,7 @@ final class AudioEngine {
                 }
 
                 if let cfg = nextCfg {
+                    dsp.resetState()
                     dsp.updateLive(settings: cfg, replayGainDb: nextRG)
                 }
 
@@ -679,7 +723,8 @@ final class AudioEngine {
                 currentTrack = nextTrack
                 currentURL = nextURL
                 currentDuration = nextDur
-                playedFrames = Int64(readFrames)
+                sourceHz = preloadedSourceHz
+                playedFrames = Int64(readFrames) - Int64(processedFrames)
                 seekBaseSeconds = 0.0
                 eofReached = false
                 finishedNotified = false
@@ -695,6 +740,10 @@ final class AudioEngine {
                 if chunk.isEmpty { break }
                 collected.append(chunk)
             }
+            if collected.count < byteSize, let proc = pipeProcess {
+                proc.waitUntilExit()
+                readFailed = proc.terminationStatus != 0
+            }
             let validFrames = collected.count / 8
             if validFrames > 0 {
                 collected.withUnsafeBytes { raw in
@@ -707,37 +756,43 @@ final class AudioEngine {
         }
         decoderLock.unlock()
 
+        if readFailed {
+            stateLock.lock()
+            let notify = !finishedNotified
+            finishedNotified = true
+            stateLock.unlock()
+            if notify { loaderQueue.async { [weak self] in self?.fail(gen, "音频读取中断，请检查文件或外置存储") } }
+            return
+        }
         if let (nextTrack, nextDur) = transitionedTrack {
             updateNowPlaying(track: nextTrack, isPlaying: true, elapsed: 0)
             DispatchQueue.main.async { [weak self] in
+                guard self?.isCurrent(gen) == true else { return }
                 self?.onGaplessTransition?(nextTrack, nextDur)
             }
         }
 
         if readFrames > 0 {
-            dsp.processInterleavedStereo(dstPtr, frameCount: Int(readFrames))
+            dsp.processInterleavedStereo(dstPtr.advanced(by: processedFrames * 2),
+                                         frameCount: Int(readFrames) - processedFrames)
             buffer.pointee.mAudioDataByteSize = readFrames * 8
-            AudioQueueEnqueueBuffer(queue, buffer, 0, nil)
-            if transitionedTrack == nil {
-                stateLock.lock()
-                playedFrames += Int64(readFrames)
-                stateLock.unlock()
+            stateLock.lock()
+            pendingAudioBuffers += 1
+            if transitionedTrack == nil { playedFrames += Int64(readFrames) }
+            stateLock.unlock()
+            if AudioQueueEnqueueBuffer(queue, buffer, 0, nil) != noErr {
+                loaderQueue.async { [weak self] in self?.fail(gen, "音频输出缓冲提交失败") }
             }
         } else {
-            memset(buffer.pointee.mAudioData, 0, byteSize)
-            buffer.pointee.mAudioDataByteSize = framesPerBuffer * 8
-            AudioQueueEnqueueBuffer(queue, buffer, 0, nil)
-
+            // EOF is a decoder event. Let every outstanding audio buffer finish first.
             stateLock.lock()
-            let alreadyNotified = finishedNotified
             eofReached = true
-            if !alreadyNotified && !isStopping {
-                finishedNotified = true
-            }
+            let notify = !finishedNotified && !isStopping && pendingAudioBuffers == 0
+            if notify { finishedNotified = true }
             stateLock.unlock()
-
-            if !alreadyNotified && !stopping {
+            if notify {
                 DispatchQueue.main.async { [weak self] in
+                    guard self?.isCurrent(gen) == true else { return }
                     self?.onTrackFinished?()
                 }
             }
@@ -746,12 +801,7 @@ final class AudioEngine {
 
     private func makePCMPipe(url: URL, sampleRate: Int, seekSeconds: Double) -> (Process, FileHandle)? {
         let proc = Process()
-        proc.executableURL = pythonExecutable
-        proc.currentDirectoryURL = projectRoot
-        var env = ProcessInfo.processInfo.environment
-        env["PYTHONPATH"] = projectRoot.path
-        proc.environment = env
-        proc.arguments = [
+        let arguments = [
             "-m", "musicdl_tool.native_bridge",
             "decode-pcm", url.path,
             "--sample-rate", "\(sampleRate)",
@@ -761,6 +811,7 @@ final class AudioEngine {
         proc.standardOutput = pipe
         proc.standardError = FileHandle.nullDevice
         do {
+            try LibraryStore.configureWorker(proc, root: projectRoot, arguments: arguments)
             try proc.run()
             return (proc, pipe.fileHandleForReading)
         } catch {
@@ -787,9 +838,21 @@ final class AudioEngine {
             let playing = self.isPlayingFlag
             let elapsed = self.currentElapsedLocked()
             let dur = self.currentDuration
+            let gen = self.activeGeneration
+            let source = self.sourceHz
+            let output = Int(self.currentSampleRate)
+            let device = self.activeDeviceUID.isEmpty ? nil : self.outputDevice
+            let exclusive = self.hoggedDeviceID != kAudioObjectUnknown
+            let viaPython = self.usingPipe
             self.stateLock.unlock()
             guard playing else { return }
+            let id = device ?? CoreAudioHAL.defaultOutputDeviceID()
+            let rate = CoreAudioHAL.getNominalSampleRate(id).map { Int($0.rounded()) }
+            let format = PlaybackFormat(source: source, output: output, deviceRate: rate,
+                                        deviceID: id, exclusive: exclusive, viaPython: viaPython)
             DispatchQueue.main.async {
+                guard self.isCurrent(gen), self.isPlaying else { return }
+                self.onFormat?(format)
                 self.onTimeUpdate?(elapsed, dur)
             }
         }
@@ -806,18 +869,18 @@ final class AudioEngine {
         let center = MPRemoteCommandCenter.shared()
         center.playCommand.isEnabled = true
         center.playCommand.addTarget { [weak self] _ in
-            self?.resume()
+            DispatchQueue.main.async { self?.onRemotePlayback?(true) }
             return .success
         }
         center.pauseCommand.isEnabled = true
         center.pauseCommand.addTarget { [weak self] _ in
-            self?.pause()
+            DispatchQueue.main.async { self?.onRemotePlayback?(false) }
             return .success
         }
         center.togglePlayPauseCommand.isEnabled = true
         center.togglePlayPauseCommand.addTarget { [weak self] _ in
             guard let self else { return .commandFailed }
-            if self.isPlaying { self.pause() } else { self.resume() }
+            DispatchQueue.main.async { self.onRemotePlayback?(!self.isPlaying) }
             return .success
         }
         center.nextTrackCommand.isEnabled = true
@@ -833,6 +896,7 @@ final class AudioEngine {
     }
 
     private func updateNowPlaying(track: Track, isPlaying: Bool, elapsed: Double) {
+        guard systemMedia else { return }
         let info: [String: Any] = [
             MPMediaItemPropertyTitle: track.displayTitle,
             MPMediaItemPropertyArtist: track.displayArtist,

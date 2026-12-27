@@ -48,7 +48,30 @@ enum SelfTestRunner {
     static func run() -> Int32 {
         let t0 = CFAbsoluteTimeGetCurrent()
         let store = LibraryStore()
-        let tracks = store.loadTracks()
+        if Bundle.main.bundleURL.pathExtension == "app" {
+            let proc = Process()
+            let check = """
+            import sys, pathlib, av, numpy, sqlite3, ssl, bs4, httpx, mutagen
+            from musicdl import musicdl
+            from musicdl_tool import native_bridge, health, storage_utils
+            root = pathlib.Path(sys.executable).resolve().parents[1]
+            assert pathlib.Path(sys.prefix).resolve() == root
+            assert all(pathlib.Path(p).resolve().is_relative_to(root) for p in sys.path)
+            assert storage_utils.PROJECT_ROOT.resolve() == pathlib.Path.cwd()
+            """
+            do {
+                guard store.runtimeAvailable else { return 1 }
+                try LibraryStore.configureWorker(proc, root: store.projectRoot, arguments: ["-c", check])
+                proc.standardOutput = FileHandle.nullDevice
+                try proc.run()
+                proc.waitUntilExit()
+                guard proc.terminationStatus == 0 else { return 1 }
+            } catch {
+                fputs("FAIL: bundled worker could not start\n", stderr)
+                return 1
+            }
+        }
+        guard let tracks = try? store.loadTracks() else { return 1 }
         let playlists = store.loadPlaylists()
         let dspSettings = store.loadDSPSettings()
         let devices = CoreAudioHAL.listOutputDevices()
@@ -108,18 +131,39 @@ struct MusicDLNativeApp: App {
                 .onAppear {
                     let state = appState
                     let opener = openWindow
-                    appDelegate.onTerminate = {
-                        Task { @MainActor in
-                            state.shutdown()
-                        }
-                    }
+                    appDelegate.onTerminate = { state.shutdown() }
                     appDelegate.onReopenMainWindow = {
                         opener(id: "main")
                     }
                 }
         }
+        .defaultSize(width: 1160, height: 780)
         .commands {
+            CommandMenu("资料库") {
+                Button("搜索当前曲库或音源") {
+                    if appState.selection != .downloads { appState.selection = .library }
+                    appState.searchFocusRequest &+= 1
+                }.keyboardShortcut("f", modifiers: .command)
+                Button("刷新曲库") { appState.syncLibraryFromDisk() }
+                    .keyboardShortcut("r", modifiers: .command)
+                    .disabled(appState.isSyncingLibrary)
+                Button("新建歌单") { appState.showNewPlaylistSheet = true }
+                    .keyboardShortcut("n", modifiers: .command)
+                Divider()
+                Button("曲库体检") { appState.selection = .health }
+                    .keyboardShortcut("h", modifiers: [.command, .shift])
+                Button("搜歌与下载") { appState.selection = .downloads }
+                    .keyboardShortcut("d", modifiers: [.command, .shift])
+                Button("音频设置") { appState.selection = .dsp }
+                    .keyboardShortcut(",", modifiers: .command)
+            }
             CommandMenu("播放") {
+                Button("显示或隐藏播放队列") { appState.showQueueDrawer.toggle() }
+                    .keyboardShortcut("j", modifiers: .command)
+                Button("定位当前歌曲") { appState.locateCurrentTrack() }
+                    .keyboardShortcut("l", modifiers: .command)
+                    .disabled(appState.currentTrack == nil)
+                Divider()
                 Button(appState.isPlaying ? "暂停" : "播放") {
                     appState.togglePlayPause()
                 }

@@ -9,11 +9,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import signal
 import sys
+from contextlib import redirect_stdout, closing
 from pathlib import Path
 from typing import Any
 
-from .storage_utils import DEFAULT_MUSIC_DIR
+from .storage_utils import DEFAULT_MUSIC_DIR, is_music_volume_available
 
 
 def _emit(obj: dict[str, Any]) -> None:
@@ -28,7 +30,8 @@ def _cmd_search(args: argparse.Namespace) -> int:
     errors: list[str] = []
 
     try:
-        items = PyMusicDLClient().search(args.query, sources=sources)
+        with redirect_stdout(sys.stderr):
+            items = PyMusicDLClient().search(args.query, sources=sources)
         for idx, it in enumerate(items):
             results.append({
                 "id": f"py_{idx}_{it.get('source', '')}_{it.get('song_id', idx)}",
@@ -50,7 +53,9 @@ def _cmd_search(args: argparse.Namespace) -> int:
             from .client import MusicDLClient
 
             go_client = MusicDLClient()
-            if go_client.health():
+            if not go_client.health():
+                errors.append("go: 服务不可用")
+            else:
                 for idx, it in enumerate(go_client.search(args.query, sources=sources)):
                     results.append({
                         "id": f"go_{idx}_{it.get('source', '')}_{it.get('id', idx)}",
@@ -67,6 +72,9 @@ def _cmd_search(args: argparse.Namespace) -> int:
         except Exception as exc:
             errors.append(f"go: {exc}")
 
+    if errors and not results:
+        _emit({"ok": False, "error": " / ".join(errors), "errors": errors})
+        return 1
     _emit({"ok": True, "items": results, "errors": errors})
     return 0
 
@@ -75,7 +83,12 @@ def _cmd_download(args: argparse.Namespace) -> int:
     payload = json.loads(sys.stdin.read())
     engine = payload.get("engine", "pymusicdl")
     song = payload.get("raw") or payload
-    dest_dir = Path(args.dest_dir or (DEFAULT_MUSIC_DIR / "单曲"))
+    music_dir = Path(args.music_dir or DEFAULT_MUSIC_DIR).resolve()
+    if not is_music_volume_available(music_dir):
+        raise RuntimeError("曲库未挂载或目录不可用")
+    dest_dir = Path(args.dest_dir or (music_dir / "单曲")).resolve()
+    if not dest_dir.is_relative_to(music_dir):
+        raise ValueError("下载目录必须位于曲库内")
     dest_dir.mkdir(parents=True, exist_ok=True)
 
     last_pct = -1
@@ -92,51 +105,49 @@ def _cmd_download(args: argparse.Namespace) -> int:
             last_pct = pct
             _emit({"event": "progress", "percent": pct})
 
-    _emit({"event": "progress", "percent": 2})
+    def before_publish() -> None:
+        # Once committed, finish indexing even if a late cancel races publication.
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        _emit({"event": "saving"})
+
+    _emit({"event": "progress", "percent": 0})
 
     if engine == "go":
         from .client import MusicDLClient
-        saved = MusicDLClient().download(song, dest_dir, progress_cb=on_progress)
+        saved = MusicDLClient().download(song, dest_dir, progress_cb=on_progress, before_publish=before_publish)
     else:
         from .pymusicdl_client import PyMusicDLClient
-        saved = PyMusicDLClient().download(song, dest_dir, progress_cb=on_progress)
+        saved = PyMusicDLClient().download(song, dest_dir, progress_cb=on_progress, before_publish=before_publish)
 
-    verdict = None
-    cutoff_hz = None
+    warnings = []
+    info = {}
     if args.verify_lossless and saved.suffix.lower() in {".flac", ".wav", ".alac", ".ape"}:
         _emit({"event": "verifying"})
         try:
             from .lossless_check import check_lossless
-            res = check_lossless(saved)
-            verdict = res.get("verdict")
-            cutoff_hz = res.get("cutoff_hz")
-        except Exception:
-            pass
+            info = check_lossless(saved)
+            if info.get("verdict") == "error":
+                warnings.append("频谱校验失败")
+                info = {}
+        except Exception as exc:
+            warnings.append(f"频谱校验失败 · {exc}")
 
-    music_dir = Path(args.music_dir or DEFAULT_MUSIC_DIR)
     try:
         from .library_db import LibraryIndex
-        if music_dir.exists():
-            db = LibraryIndex(music_dir=music_dir)
-            try:
-                db.sync()
-                if verdict:
-                    try:
-                        rel = str(saved.relative_to(music_dir)).replace("\\", "/")
-                        db.update_lossless_verdict(rel, str(verdict), cutoff_hz)
-                    except Exception:
-                        pass
-            finally:
-                db.close()
-    except Exception:
-        pass
+        with closing(LibraryIndex(music_dir=music_dir)) as db:
+            track = db.upsert_track(saved, lossless_info=info)
+            if track.get("error"):
+                warnings.append("已入库，但音频标签读取失败")
+    except Exception as exc:
+        warnings.append(f"文件已保存，入库失败，请刷新曲库 · {exc}")
 
     _emit({
         "event": "done",
         "ok": True,
         "path": str(saved),
-        "lossless_verdict": verdict,
-        "cutoff_hz": cutoff_hz,
+        "lossless_verdict": info.get("verdict"),
+        "warnings": warnings,
+        "cutoff_hz": info.get("cutoff_hz"),
     })
     return 0
 
@@ -150,6 +161,12 @@ def _cmd_sync_library(args: argparse.Namespace) -> int:
         stats = db.sync(force_full=bool(args.force))
     finally:
         db.close()
+    if stats.get("skipped"):
+        reason = {"concurrent_change": "扫描期间曲库有更新，已保留新记录，请稍后刷新",
+                  "volume_offline": "曲库未挂载", "empty_scan_guard": "扫描结果为空，已保留索引",
+                  "incomplete_scan": "扫描不完整，已保留索引 · " + stats.get("first_error", "")}
+        _emit({"ok": False, "stats": stats, "error": reason[stats["skipped"]]})
+        return 1
     _emit({"ok": True, "stats": stats})
     return 0
 
@@ -177,10 +194,7 @@ def _cmd_decode_pcm(args: argparse.Namespace) -> int:
         if stream is None:
             return 2
         if seek_sec > 0.0 and stream.time_base:
-            try:
-                container.seek(int(seek_sec / float(stream.time_base)), stream=stream, any_frame=False)
-            except Exception:
-                pass
+            container.seek(int(seek_sec / float(stream.time_base)), stream=stream, any_frame=False)
         resampler = av.AudioResampler(format="flt", layout="stereo", rate=target_rate)
         out = sys.stdout.buffer
         for frame in container.decode(stream):
@@ -198,9 +212,23 @@ def _cmd_decode_pcm(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_health(args: argparse.Namespace) -> int:
+    from .health import execute
+    payload = json.load(sys.stdin)
+    def progress(current, total, file):
+        _emit(dict(event="progress", current=current, total=total, file=file))
+    result = execute(Path(args.music_dir), payload, progress)
+    _emit(dict(ok=True, **result))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="musicdl-native-bridge")
     sub = parser.add_subparsers(dest="cmd", required=True)
+
+    health = sub.add_parser("health")
+    health.add_argument("--music-dir", required=True)
+    health.set_defaults(func=_cmd_health)
 
     p_search = sub.add_parser("search")
     p_search.add_argument("query")
@@ -233,7 +261,10 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return args.func(args)
     except Exception as exc:
-        _emit({"event": "error", "ok": False, "error": str(exc)})
+        if args.cmd == "decode-pcm":
+            print(str(exc), file=sys.stderr)
+        else:
+            _emit({"event": "error", "ok": False, "error": str(exc)})
         return 1
 
 

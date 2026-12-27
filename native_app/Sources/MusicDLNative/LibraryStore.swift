@@ -3,6 +3,7 @@ import AVFoundation
 import Foundation
 import ImageIO
 import SQLite3
+import CryptoKit
 
 /// Direct SQLite3 library reader + JSON persistence for playlists, DSP & playback snapshot.
 final class LibraryStore: @unchecked Sendable {
@@ -31,32 +32,81 @@ final class LibraryStore: @unchecked Sendable {
         coverCache.countLimit = 80
     }
 
+    private static var runtime: URL? {
+        guard Bundle.main.bundleURL.pathExtension == "app" else { return nil }
+        return Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/Runtime")
+    }
+
     static func detectProjectRoot() -> URL {
+        if runtime != nil {
+            if CommandLine.arguments.contains("--self-test"),
+               let testRoot = ProcessInfo.processInfo.environment["MUSICDL_SUPPORT_ROOT"], testRoot.hasPrefix("/") {
+                return URL(fileURLWithPath: testRoot)
+            }
+            return FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+                .appendingPathComponent("MusicDL", isDirectory: true)
+        }
         if let env = ProcessInfo.processInfo.environment["MUSICDL_PROJECT_ROOT"], !env.isEmpty {
             return URL(fileURLWithPath: env)
         }
-        let candidates: [URL] = [
-            URL(fileURLWithPath: FileManager.default.currentDirectoryPath),
-            Bundle.main.bundleURL.deletingLastPathComponent(),
-            Bundle.main.bundleURL.deletingLastPathComponent().deletingLastPathComponent(),
-            URL(fileURLWithPath: "/Users/cycle/Agents/tools/musicdl"),
-        ]
-        for base in candidates {
+        // Resolve the source checkout on first launch, even before an index exists.
+        let bundle = Bundle.main.bundleURL
+        let parent = bundle.deletingLastPathComponent()
+        let bases = [parent, URL(fileURLWithPath: FileManager.default.currentDirectoryPath)]
+        for base in bases {
             var cur = base
-            for _ in 0..<5 {
-                let probe = cur.appendingPathComponent("data/library.db")
-                if FileManager.default.fileExists(atPath: probe.path) {
-                    return cur
-                }
-                let parent = cur.deletingLastPathComponent()
-                if parent.path == cur.path { break }
-                cur = parent
+            for _ in 0..<9 {
+                if ["pyproject.toml", "musicdl_tool/native_bridge.py"].allSatisfy({
+                    FileManager.default.fileExists(atPath: cur.appendingPathComponent($0).path)
+                }) { return cur }
+                let next = cur.deletingLastPathComponent()
+                if next == cur { break }
+                cur = next
             }
         }
-        return URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+        return parent
+    }
+
+    static func interpreter(at root: URL) -> URL {
+        runtime?.appendingPathComponent("bin/python3") ?? root.appendingPathComponent(".venv/bin/python")
+    }
+
+    static func configureWorker(_ proc: Process, root: URL, arguments: [String]) throws {
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        proc.executableURL = interpreter(at: root)
+        proc.currentDirectoryURL = root
+        var env = ProcessInfo.processInfo.environment
+        env["MUSICDL_SUPPORT_ROOT"] = root.path
+        if let runtime {
+            env = env.filter { !$0.key.hasPrefix("PYTHON") && !$0.key.hasPrefix("DYLD_") }
+            env.removeValue(forKey: "VIRTUAL_ENV")
+            env.removeValue(forKey: "MUSICDL_PROJECT_ROOT")
+            env["PATH"] = runtime.appendingPathComponent("bin").path + ":/usr/bin:/bin:/usr/sbin:/sbin"
+            proc.arguments = ["-I", "-B"] + arguments
+        } else {
+            env["PYTHONPATH"] = root.path
+            proc.arguments = arguments
+        }
+        proc.environment = env
+    }
+
+    var runtimeAvailable: Bool {
+        let base = Self.runtime.map { $0.appendingPathComponent("lib/python3.12/site-packages") } ?? projectRoot
+        return FileManager.default.isExecutableFile(atPath: Self.interpreter(at: projectRoot).path) &&
+        FileManager.default.fileExists(atPath: base.appendingPathComponent("musicdl_tool/native_bridge.py").path)
+    }
+
+    var externalVolume: URL? {
+        let parts = musicDir.standardizedFileURL.pathComponents
+        guard parts.count >= 3, parts[1] == "Volumes" else { return nil }
+        return URL(fileURLWithPath: "/Volumes").appendingPathComponent(parts[2])
     }
 
     var isMusicVolumeAvailable: Bool {
+        if let volume = externalVolume {
+            guard let mounted = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: nil),
+                  mounted.contains(where: { $0.standardizedFileURL.path == volume.path }) else { return false }
+        }
         var isDir: ObjCBool = false
         return FileManager.default.fileExists(atPath: musicDir.path, isDirectory: &isDir) && isDir.boolValue
     }
@@ -76,13 +126,13 @@ final class LibraryStore: @unchecked Sendable {
         return nil
     }
 
-    func loadTracks() -> [Track] {
+    func loadTracks() throws -> [Track] {
         guard FileManager.default.fileExists(atPath: libraryDBPath.path) else { return [] }
         var db: OpaquePointer?
         guard sqlite3_open_v2(libraryDBPath.path, &db, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK,
               let db else {
             if let db { sqlite3_close(db) }
-            return []
+            throw CocoaError(.fileReadNoPermission)
         }
         defer { sqlite3_close(db) }
         _ = sqlite3_exec(db, "PRAGMA query_only = ON; PRAGMA busy_timeout = 3000;", nil, nil, nil)
@@ -96,13 +146,16 @@ final class LibraryStore: @unchecked Sendable {
         """
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
-            return []
+            throw CocoaError(.fileReadCorruptFile)
         }
         defer { sqlite3_finalize(stmt) }
 
         var tracks: [Track] = []
         tracks.reserveCapacity(1024)
-        while sqlite3_step(stmt) == SQLITE_ROW {
+        while true {
+            let rc = sqlite3_step(stmt)
+            if rc == SQLITE_DONE { break }
+            guard rc == SQLITE_ROW else { throw CocoaError(.fileReadUnknown) }
             let file = Self.colText(stmt, 0)
             let title = Self.colText(stmt, 1)
             let artist = Self.colText(stmt, 2)
@@ -182,11 +235,10 @@ final class LibraryStore: @unchecked Sendable {
         return decoded
     }
 
-    func savePlaybackSnapshot(_ snapshot: PlaybackSnapshot) {
+    func savePlaybackSnapshot(_ snapshot: PlaybackSnapshot) throws {
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted]
-        guard let data = try? enc.encode(snapshot) else { return }
-        try? atomicWrite(data, to: playbackSnapshotPath)
+        try atomicWrite(enc.encode(snapshot), to: playbackSnapshotPath)
     }
 
     /// Native Swift .m3u / .m3u8 parser resolving entries relative to musicDir.
@@ -261,27 +313,45 @@ final class LibraryStore: @unchecked Sendable {
     }
 
     /// Load and downsample embedded cover art (160px) with bounded 80-item LRU cache.
-    func loadCoverThumbnail(for relativePath: String) -> NSImage? {
-        let key = relativePath as NSString
-        if let cached = coverCache.object(forKey: key) {
-            return cached
+    func loadCoverThumbnail(for relativePath: String) async -> NSImage? {
+        guard let url = resolveAudioURL(for: relativePath),
+              let attrs = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey]),
+              let modified = attrs.contentModificationDate, let size = attrs.fileSize else { return nil }
+        let identity = "\(url.path)|\(modified.timeIntervalSince1970)|\(size)"
+        let key = identity as NSString
+        if let cached = coverCache.object(forKey: key) { return cached }
+
+        // Fixed slots bound disk use. A full digest prevents collisions from showing the wrong art.
+        let digest = Data(SHA256.hash(data: Data(identity.utf8)))
+        let slot = (Int(digest[0]) * 256 + Int(digest[1])) % 1024
+        let dir = projectRoot.appendingPathComponent("data/cover-cache")
+        let file = dir.appendingPathComponent(String(slot))
+        if let bytes = try? Data(contentsOf: file), bytes.starts(with: digest),
+           let thumb = NSImage(data: Data(bytes.dropFirst(digest.count))) {
+            coverCache.setObject(thumb, forKey: key)
+            return thumb
         }
-        guard let url = resolveAudioURL(for: relativePath) else { return nil }
-        guard let rawImageData = Self.extractArtworkData(from: url),
-              let thumb = Self.downsampleImage(data: rawImageData, maxPixel: 160)
-        else { return nil }
+        guard !Task.isCancelled, let raw = await Self.extractArtworkData(from: url),
+              let thumb = Self.downsampleImage(data: raw, maxPixel: 160) else { return nil }
         coverCache.setObject(thumb, forKey: key)
+        if let cg = thumb.cgImage(forProposedRect: nil, context: nil, hints: nil),
+           let png = NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:]),
+           png.count <= 128 * 1024 {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try? (digest + png).write(to: file, options: .atomic)
+        }
         return thumb
     }
 
-    private static func extractArtworkData(from url: URL) -> Data? {
+    private static func extractArtworkData(from url: URL) async -> Data? {
         if url.pathExtension.lowercased() == "flac",
            let data = extractFlacPicture(url: url) {
             return data
         }
         let asset = AVURLAsset(url: url)
-        for item in asset.commonMetadata where item.commonKey == .commonKeyArtwork {
-            if let data = item.dataValue { return data }
+        guard let metadata = try? await asset.load(.commonMetadata) else { return nil }
+        for item in metadata where item.commonKey == .commonKeyArtwork {
+            if let data = try? await item.load(.dataValue) { return data }
         }
         return nil
     }

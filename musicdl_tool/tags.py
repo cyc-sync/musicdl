@@ -22,11 +22,11 @@ try:
 except ImportError:
     OggOpus = None
 
-from .storage_utils import atomic_write_json, safe_save_mutagen
+from .storage_utils import PROJECT_ROOT, atomic_write_json, safe_save_mutagen
 
 AUDIO_EXTS = {".flac", ".m4a", ".mp3", ".ogg", ".opus", ".wav", ".dsf", ".ape", ".alac", ".aac"}
 SKIP_DIRS = {"检测报告", "_backup_replaced", ".Spotlight-V100", ".Trashes", "__MACOSX"}
-BACKUP_DIR = Path(__file__).resolve().parent.parent / "data" / "tag_backups"
+BACKUP_DIR = PROJECT_ROOT / "data" / "tag_backups"
 ALLOWED_TAG_KEYS = ("title", "artist", "album", "albumartist", "tracknumber", "discnumber", "date", "genre",)
 
 JUNK_PATTERNS = [
@@ -137,6 +137,13 @@ def read_tags(path: Path) -> dict[str, Any]:
                 info["date"] = _first_str(tags.get("TDRC"))
                 info["genre"] = _first_str(tags.get("TCON"))
                 info["has_cover"] = any(k.startswith("APIC") for k in tags.keys())
+        if isinstance(audio, (FLAC, OggVorbis)) or (OggOpus is not None and isinstance(audio, OggOpus)):
+            # Vorbis comments often store the total in a separate field.
+            for number, keys in (("tracknumber", ("tracktotal", "totaltracks")),
+                                 ("discnumber", ("disctotal", "totaldiscs"))):
+                total = _first_str(tags.get(keys[0])) or _first_str(tags.get(keys[1]))
+                if total.isdigit() and info[number].isdigit():
+                    info[number] += "/" + total
     except Exception as e: info["error"] = str(e)
     return info
 
@@ -219,6 +226,14 @@ def write_tags(path: Path, updates: dict[str, str]) -> None:
             for k in ("title", "artist", "album", "albumartist", "tracknumber", "discnumber", "date", "genre"):
                 if k in updates:
                     val = str(updates[k]).strip()
+                    totals = {"tracknumber": ("tracktotal", "totaltracks"),
+                              "discnumber": ("disctotal", "totaldiscs")}
+                    if k in totals and any(key in audio for key in totals[k]):
+                        val, _, total = val.partition("/")
+                        for key in totals[k]:
+                            if key in audio:
+                                if total: audio[key] = total
+                                else: del audio[key]
                     if val: audio[k] = val
                     elif k in audio: del audio[k]
             return

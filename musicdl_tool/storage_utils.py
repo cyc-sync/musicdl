@@ -9,8 +9,9 @@ import unicodedata
 from pathlib import Path
 from typing import Any
 
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_MUSIC_DIR = Path("/Volumes/Sandisk TF/音乐")
+RESOURCE_ROOT = Path(__file__).resolve().parent.parent
+PROJECT_ROOT = Path(os.environ.get("MUSICDL_SUPPORT_ROOT") or RESOURCE_ROOT)
+DEFAULT_MUSIC_DIR = Path(os.environ.get("MUSICDL_MUSIC_DIR") or "/Volumes/Sandisk TF/音乐").expanduser()
 
 
 def normalize_track_key(key: str) -> str:

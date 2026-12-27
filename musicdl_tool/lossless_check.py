@@ -93,9 +93,12 @@ def check_lossless(path: str | Path, window_s: float = 8.0) -> dict[str, Any]:
         "drop_db": None,
         "above_cutoff_max_dbfs": None,
         "verdict": "unknown",
+        "confidence": "low",
+        "windows": 0,
         "reason": "",
     }
-    if ext in LOSSY_EXTS:
+    codec = str(getattr(ainfo, "codec", "")).lower()
+    if ext in LOSSY_EXTS or codec.startswith(("mp4a", "aac")):
         result["verdict"] = "lossy_format"
         result["reason"] = f"{ext} is inherently a lossy format"
         return result
@@ -107,12 +110,19 @@ def check_lossless(path: str | Path, window_s: float = 8.0) -> dict[str, Any]:
                 result["reason"] = "no audio stream"
                 return result
             stream = audio_streams[0]
+            if stream.codec_context.name in {"aac", "mp3", "vorbis", "opus"}:
+                result.update(verdict="lossy_format", reason="lossy codec")
+                return result
             sr = int(stream.rate or sample_rate)
+            if sr < 40000 or sr > 384000:
+                result["reason"] = "采样率不适用于此频谱检测"
+                return result
+            window_s = min(window_s, 768000 / sr)
             result["sample_rate"] = sr
             result["nyquist_hz"] = sr // 2
             dur = duration or (float(stream.duration * stream.time_base) if stream.duration and stream.time_base else 0.0)
             result["duration"] = round(dur, 2)
-            starts = [dur * 0.25, dur * 0.50, dur * 0.75] if dur > window_s * 2 else [0.0]
+            starts = [(dur - window_s) * f for f in (0.15, 0.5, 0.85)] if dur >= window_s * 3 else [0.0]
             all_samples: list[np.ndarray] = []
             for st in starts:
                 seg = _decode_window_mono(container, stream, st, window_s)
@@ -130,12 +140,12 @@ def check_lossless(path: str | Path, window_s: float = 8.0) -> dict[str, Any]:
     db_list = []
     for arr in all_samples:
         f, db = _avg_spectrum_db(arr, sr)
-        if f.size > 0:
+        if f.size > 0 and np.isfinite(db).all() and np.median(db[(f > 2000) & (f < 10000)]) > -115:
             freqs = f
             db_list.append(db)
+    result["windows"] = len(db_list)
     if freqs is None or not db_list:
-        result["verdict"] = "error"
-        result["reason"] = "empty spectrum"
+        result["reason"] = "静音或有效频带不足"
         return result
     avg_db = 10.0 * np.log10(np.mean(np.power(10.0, np.array(db_list) / 10.0), axis=0))
     band_hz = 200.0
@@ -162,7 +172,9 @@ def check_lossless(path: str | Path, window_s: float = 8.0) -> dict[str, Any]:
     if active_idx.size > 0:
         last_idx = int(active_idx[-1])
         cutoff_hz = float(c_arr[last_idx])
-    else: cutoff_hz = 12000.0
+    else:
+        result["reason"] = "高频能量不足，无法区分录音特征和转码"
+        return result
     above_mask = c_arr >= (cutoff_hz + 400.0)
     below_mask = (c_arr >= cutoff_hz - 1000.0) & (c_arr <= cutoff_hz)
     above_max = float(np.max(l_arr[above_mask])) if np.any(above_mask) else float(l_arr[-1])
@@ -181,21 +193,36 @@ def check_lossless(path: str | Path, window_s: float = 8.0) -> dict[str, Any]:
         if d > sharp_drop and after < (ref_db - 40.0):
             sharp_drop = d
             sharp_cut_hz = float(c_arr[i])
+    # Confidence describes repeatability of spectral evidence, not provenance.
+    result["confidence"] = "medium" if len(db_list) > 1 else "low"
     if sr >= 96000 and cutoff_hz <= 25000 and above_max <= -120.0 and drop_db >= 15.0:
         result["verdict"] = "fake_upsampled"
         result["reason"] = f"{sr//1000}kHz file cuts off sharply at {cutoff_hz/1000:.1f} kHz (drop={drop_db} dB, above={above_max:.1f} dBFS) — upsampled from 44.1/48kHz"
     elif sr >= 48000 and cutoff_hz <= 23000 and above_max <= -120.0 and drop_db >= 15.0:
         result["verdict"] = "fake_upsampled"
         result["reason"] = f"{sr//1000}kHz file cuts off sharply at {cutoff_hz/1000:.1f} kHz (drop={drop_db} dB, above={above_max:.1f} dBFS) — upsampled from 44.1kHz"
-    elif cutoff_hz <= 20500 and above_max <= -110.0:
+    elif cutoff_hz <= 20500 and above_max <= -110.0 and drop_db >= 18.0:
         result["verdict"] = "fake_lossy_transcode"
         result["reason"] = f"High-frequency brickwall at {cutoff_hz/1000:.1f} kHz (drop={drop_db} dB, above={above_max:.1f} dBFS) — likely lossy transcode"
     elif sharp_cut_hz is not None and sharp_cut_hz <= 21200 and sharp_drop >= 20.0:
         result["verdict"] = "suspicious_cutoff"
         result["reason"] = f"Sharp {sharp_drop:.1f} dB drop at {sharp_cut_hz/1000:.1f} kHz — check spectrum (possible 320k/lossy source)"
+    elif cutoff_hz < min(20500, sr * 0.45):
+        result.update(verdict="unknown", reason="频带较窄，但未检测到明显陡降", confidence="low")
     else:
         result["verdict"] = "likely_lossless"
         result["reason"] = f"Frequency content extends to {cutoff_hz/1000:.1f} kHz (Nyquist {sr/2000:.1f} kHz, drop={drop_db} dB)"
+    if result["verdict"].startswith(("fake_", "suspicious")):
+        edge = sharp_cut_hz if result["verdict"] == "suspicious_cutoff" else cutoff_hz
+        before = (freqs > edge - 1000) & (freqs < edge - 200)
+        after = (freqs > edge + 400) & (freqs < edge + 1200)
+        votes = sum(float(np.median(db[before]) - np.median(db[after])) >= 18
+                    for db in db_list) if after.any() else 0
+        if votes < 2:
+            result.update(verdict="suspicious_cutoff", confidence="low", reason="仅局部出现高频衰减，请人工复核")
+        else:
+            result.update(confidence="high" if votes == 3 else "medium",
+                          reason=f"{votes} 个片段在 {edge / 1000:.1f} kHz 附近出现陡降，可能与音源或母带处理有关")
     return result
 
 def _decode_fingerprint_waveform(path: Path, target_sr: int = 8000, max_seconds: float = 300.0) -> np.ndarray:

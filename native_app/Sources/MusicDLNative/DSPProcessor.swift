@@ -44,10 +44,10 @@ final class DSPProcessor {
         defer { lock.unlock() }
         let srChanged = abs(self.sampleRate - sampleRate) > 1.0
         self.sampleRate = max(8000.0, sampleRate)
-        self.eqEnabled = settings.eqEnabled
+        self.eqEnabled = settings.directMode != true && settings.eqEnabled
         self.eqGains = settings.eqGains.count == 10 ? settings.eqGains : Array(repeating: 0.0, count: 10)
         self.eqPreampDb = settings.eqPreampDb
-        self.replayGainDb = replayGainDb
+        self.replayGainDb = settings.directMode == true ? 0 : replayGainDb
         self.muted = settings.muted
         self.linearVolume = Float(settings.clampedVolume)
         rebuildCoefficientsLocked()
@@ -62,10 +62,11 @@ final class DSPProcessor {
     func updateLive(settings: DSPSettings, replayGainDb: Double? = nil) {
         lock.lock()
         defer { lock.unlock() }
-        self.eqEnabled = settings.eqEnabled
+        self.eqEnabled = settings.directMode != true && settings.eqEnabled
         self.eqGains = settings.eqGains.count == 10 ? settings.eqGains : Array(repeating: 0.0, count: 10)
         self.eqPreampDb = settings.eqPreampDb
-        if let rg = replayGainDb {
+        if settings.directMode == true { self.replayGainDb = 0 }
+        else if let rg = replayGainDb {
             self.replayGainDb = rg
         }
         self.muted = settings.muted

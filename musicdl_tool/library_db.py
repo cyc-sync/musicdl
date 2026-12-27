@@ -263,6 +263,17 @@ class LibraryIndex:
                 total = self._conn.execute("SELECT COUNT(*) FROM tracks").fetchone()[0]
             return {"added": 0, "updated": 0, "removed": 0, "total_tracks": total, "scanned_at": self._get_meta("scanned_at"), "skipped": "volume_offline"}
 
+        # Snapshot before enumeration so newly indexed downloads cannot appear deleted.
+        with self._lock:
+            version = self._conn.execute("PRAGMA data_version").fetchone()[0]
+            changes = self._conn.total_changes
+            rows = self._conn.execute("SELECT file, mtime, size_bytes, lossless_verdict, lossless_cutoff_hz FROM tracks").fetchall()
+        existing = {
+            normalize_track_key(r["file"]): (r["mtime"], r["size_bytes"], r["lossless_verdict"], r["lossless_cutoff_hz"], r["file"])
+            for r in rows
+        }
+
+        errors: list[str] = []
         disk_files: dict[str, tuple[os.stat_result, Path]] = {}
         base_str = str(music_dir)
         base_prefix_len = len(base_str.rstrip(os.sep)) + 1
@@ -284,21 +295,19 @@ class LibraryIndex:
                                     disk_files[normalize_track_key(entry.path[base_prefix_len:])] = (
                                         entry.stat(follow_symlinks=False), Path(entry.path),
                                     )
-                        except OSError:
-                            continue
-            except OSError:
-                return
+                        except OSError as exc:
+                            errors.append(str(exc))
+            except OSError as exc:
+                errors.append(str(exc))
 
         _scan_dir(base_str)
 
-        with self._lock:
-            rows = self._conn.execute("SELECT file, mtime, size_bytes, lossless_verdict, lossless_cutoff_hz FROM tracks").fetchall()
-        existing = {
-            normalize_track_key(r["file"]): (r["mtime"], r["size_bytes"], r["lossless_verdict"], r["lossless_cutoff_hz"], r["file"])
-            for r in rows
-        }
+        if errors or not is_music_volume_available(music_dir):
+            return {"added": 0, "updated": 0, "removed": 0, "total_tracks": len(existing),
+                    "scanned_at": self._get_meta("scanned_at"), "skipped": "incomplete_scan",
+                    "errors": len(errors), "first_error": errors[0] if errors else "volume_offline"}
 
-        if not disk_files and len(existing) >= 5 and not allow_empty_wipe:
+        if not disk_files and existing and not allow_empty_wipe:
             return {"added": 0, "updated": 0, "removed": 0, "total_tracks": len(existing), "scanned_at": self._get_meta("scanned_at"), "skipped": "empty_scan_guard"}
 
         removed_files = set(existing) - set(disk_files)
@@ -328,7 +337,16 @@ class LibraryIndex:
         ]
 
         if pending_rows or raw_keys_to_remove:
-            with self._lock:
+            with self._lock, self._conn:
+                # Only lock writers for the commit, never while walking the volume.
+                self._conn.execute("BEGIN IMMEDIATE")
+                if version != self._conn.execute("PRAGMA data_version").fetchone()[0] or changes != self._conn.total_changes:
+                    return {"added": 0, "updated": 0, "removed": 0, "skipped": "concurrent_change",
+                            "total_tracks": self._conn.execute("SELECT COUNT(*) FROM tracks").fetchone()[0],
+                            "scanned_at": self._get_meta("scanned_at")}
+                if not is_music_volume_available(music_dir):
+                    return {"added": 0, "updated": 0, "removed": 0, "skipped": "volume_offline",
+                            "total_tracks": len(existing), "scanned_at": self._get_meta("scanned_at")}
                 if pending_rows:
                     self._conn.executemany(_UPSERT_SQL, pending_rows)
                 if raw_keys_to_remove:
@@ -349,25 +367,18 @@ class LibraryIndex:
         return {"added": added, "updated": updated, "removed": removed, "total_tracks": total, "scanned_at": scanned_at}
 
     def upsert_track(self, resolved: Path, lossless_info: dict[str, Any] | None = None) -> dict[str, Any]:
-        resolved = Path(resolved)
-        try:
-            rel = normalize_track_key(str(resolved.resolve().relative_to(self._resolved_music_dir)))
-        except ValueError:
-            try:
-                rel = normalize_track_key(str(resolved.relative_to(self.music_dir)))
-            except ValueError:
-                rel = normalize_track_key(resolved.name)
-        try:
-            st = resolved.stat()
-            mtime, size_bytes = st.st_mtime, st.st_size
-        except OSError:
-            mtime, size_bytes = 0.0, 0
+        resolved = Path(resolved).resolve(strict=True)
+        rel = normalize_track_key(str(resolved.relative_to(self._resolved_music_dir)))
+        st = resolved.stat()
+        mtime, size_bytes = st.st_mtime, st.st_size
         try:
             item = read_tags(resolved)
         except Exception as exc:
             item = {"error": str(exc)}
         with self._lock:
-            prev = self._conn.execute("SELECT lossless_verdict, lossless_cutoff_hz FROM tracks WHERE file = ?", (rel,)).fetchone()
+            prev = self._conn.execute("SELECT mtime, size_bytes, lossless_verdict, lossless_cutoff_hz FROM tracks WHERE file = ?", (rel,)).fetchone()
+        if prev and (prev["mtime"] != mtime or prev["size_bytes"] != size_bytes):
+            prev = None
         verdict = prev["lossless_verdict"] if prev else None
         cutoff = prev["lossless_cutoff_hz"] if prev else None
         if lossless_info is not None:
